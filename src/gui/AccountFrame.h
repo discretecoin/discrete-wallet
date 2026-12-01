@@ -10,6 +10,7 @@
 #include <QFont>
 #include <QFrame>
 #include <QList>
+#include <QTimer>
 
 class QEvent;
 class QLabel;
@@ -56,12 +57,15 @@ private:
   QFont m_accountNumberFont;
   QFont m_accountNumberStatusFont;
   QList<QMenu*> m_copyContextMenus;
+  QTimer m_balanceRefreshTimer;
+  bool m_balanceRefreshedAfterSync = false;
 
   void applyFramePalette();
   void updateAddressDisplay();
   void updateWalletAddress(const QString& _address);
-  void updateActualBalance(quint64 _balance);
-  void updatePendingBalance(quint64 _balance);
+  void scheduleBalanceRefresh();
+  void refreshBalances();
+  void setBalances(quint64 _available, quint64 _locked);
   void reset();
   void fetchAccountNumber(const QString& _address);
   void updateAccountNumberDisplay();
