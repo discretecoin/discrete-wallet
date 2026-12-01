@@ -67,6 +67,8 @@ private:
   void refreshBalances();
   void setBalances(quint64 _available, quint64 _locked);
   void reset();
+  bool isAccountNumberLookupReady() const;
+  void refreshAccountNumberAfterSync();
   void fetchAccountNumber(const QString& _address);
   void updateAccountNumberDisplay();
   void accountRegistrationCompleted(int _error, const QString& _errorText, const QString& _transactionHash);
