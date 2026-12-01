@@ -87,10 +87,12 @@ AccountFrame::AccountFrame(QWidget* _parent) : QFrame(_parent), m_ui(new Ui::Acc
   m_accountNumberResolved(false), m_accountNumberFetchInProgress(false),
   m_registrationPending(false), m_registrationProgressDialog(nullptr) {
   m_ui->setupUi(this);
+  m_balanceRefreshTimer.setSingleShot(true);
+  connect(&m_balanceRefreshTimer, &QTimer::timeout, this, &AccountFrame::refreshBalances);
   connect(&WalletAdapter::instance(), &WalletAdapter::updateWalletAddressSignal, this, &AccountFrame::updateWalletAddress);
-  connect(&WalletAdapter::instance(), &WalletAdapter::walletActualBalanceUpdatedSignal, this, &AccountFrame::updateActualBalance,
+  connect(&WalletAdapter::instance(), &WalletAdapter::walletActualBalanceUpdatedSignal, this, &AccountFrame::scheduleBalanceRefresh,
     Qt::QueuedConnection);
-  connect(&WalletAdapter::instance(), &WalletAdapter::walletPendingBalanceUpdatedSignal, this, &AccountFrame::updatePendingBalance,
+  connect(&WalletAdapter::instance(), &WalletAdapter::walletPendingBalanceUpdatedSignal, this, &AccountFrame::scheduleBalanceRefresh,
     Qt::QueuedConnection);
   connect(&WalletAdapter::instance(), &WalletAdapter::walletCloseCompletedSignal, this, &AccountFrame::reset);
   connect(&WalletAdapter::instance(), &WalletAdapter::accountRegistrationCompletedSignal, this, &AccountFrame::accountRegistrationCompleted,
@@ -105,9 +107,18 @@ AccountFrame::AccountFrame(QWidget* _parent) : QFrame(_parent), m_ui(new Ui::Acc
       updateAccountNumberDisplay();
     });
   connect(&WalletAdapter::instance(), &WalletAdapter::walletSynchronizationCompletedSignal, this, [this](int _error, const QString&) {
-    if (_error == 0) {
-      refreshAccountNumberAfterSync();
+    if (_error != 0 || !WalletAdapter::instance().isOpen()) {
+      return;
     }
+
+    // An amount displayed from the cache can reach zero before Core has ever
+    // notified observers of a nonzero balance.
+    if (!m_balanceRefreshedAfterSync && !m_address.isEmpty()) {
+      m_balanceRefreshedAfterSync = true;
+      scheduleBalanceRefresh();
+    }
+
+    refreshAccountNumberAfterSync();
   });
   connect(&NodeAdapter::instance(), &NodeAdapter::localBlockchainUpdatedSignal, this,
     [this](quint64) { refreshAccountNumberAfterSync(); });
@@ -262,19 +273,25 @@ void AccountFrame::copyAddress() {
   copyTextToClipboard(m_address, m_ui->m_copyButton);
 }
 
-void AccountFrame::updateActualBalance(quint64 _balance) {
-  const QString ticker = CurrencyAdapter::instance().getCurrencyTicker().toUpper();
-  m_ui->m_actualBalanceLabel->setText(formatPrimaryBalance(tr("Available"), divideAmount(_balance).first(), ticker));
-
-  quint64 pendingBalance = WalletAdapter::instance().getPendingBalance();
-  m_ui->m_totalBalanceLabel->setText(formatSecondaryBalance(tr("Total"), divideAmount(_balance + pendingBalance).first()));
+void AccountFrame::scheduleBalanceRefresh() {
+  if (!m_address.isEmpty() && !m_balanceRefreshTimer.isActive()) {
+    m_balanceRefreshTimer.start(0);
+  }
 }
 
-void AccountFrame::updatePendingBalance(quint64 _balance) {
-  m_ui->m_pendingBalanceLabel->setText(formatSecondaryBalance(tr("Locked"), divideAmount(_balance).first()));
+void AccountFrame::refreshBalances() {
+  // Queued notifications may carry values from before sync or a wallet switch.
+  auto& wallet = WalletAdapter::instance();
+  const quint64 available = wallet.getActualBalance();
+  const quint64 locked = wallet.getPendingBalance();
+  setBalances(available, locked);
+}
 
-  quint64 actualBalance = WalletAdapter::instance().getActualBalance();
-  m_ui->m_totalBalanceLabel->setText(formatSecondaryBalance(tr("Total"), divideAmount(_balance + actualBalance).first()));
+void AccountFrame::setBalances(quint64 _available, quint64 _locked) {
+  const QString ticker = CurrencyAdapter::instance().getCurrencyTicker().toUpper();
+  m_ui->m_actualBalanceLabel->setText(formatPrimaryBalance(tr("Available"), divideAmount(_available).first(), ticker));
+  m_ui->m_pendingBalanceLabel->setText(formatSecondaryBalance(tr("Locked"), divideAmount(_locked).first()));
+  m_ui->m_totalBalanceLabel->setText(formatSecondaryBalance(tr("Total"), divideAmount(_available + _locked).first()));
 }
 
 bool AccountFrame::isAccountNumberLookupReady() const {
@@ -620,8 +637,9 @@ void AccountFrame::registerAccountNumber() {
 }
 
 void AccountFrame::reset() {
-  updateActualBalance(0);
-  updatePendingBalance(0);
+  m_balanceRefreshTimer.stop();
+  m_balanceRefreshedAfterSync = false;
+  setBalances(0, 0);
   m_address.clear();
   m_ui->m_addressLabel->clear();
   m_ui->m_addressLabel->setToolTip(tr("Your receiving address"));
