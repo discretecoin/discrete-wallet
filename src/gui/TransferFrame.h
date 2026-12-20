@@ -40,6 +40,7 @@ signals:
 private:
   QScopedPointer<Ui::TransferFrame> m_ui;
   int m_accountNumberInputTimer;
+  quint64 m_addressRevision = 0;
   // Resolves an H-I-A-C or H-I-A-T-C account number to its registered PQ address
   // for display, mirroring the canonical resolution in Wallet/PqRecipient.h.
   void resolveAccountNumber(const QString& _input);

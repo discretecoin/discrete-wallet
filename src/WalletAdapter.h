@@ -30,6 +30,7 @@
 #include "Wallet/WalletRpcServer.h"
 #include "Wallet/PqWallet.h"
 #include "Wallet/SentPaymentsStore.h"
+#include "WalletOperationRunner.h"
 #include "crypto_pq/PqKem.h"
 #include "crypto_pq/PqDsa.h"
 
@@ -37,6 +38,13 @@ namespace WalletGui {
 
 class ITransfersContainer;
 struct YubiKeySeedMetadata;
+
+enum class SendPreflightResult {
+  Ready,
+  InsufficientAvailableBalance,
+  IncorrectFee,
+  InsufficientAmountAndFee
+};
 
 class WalletAdapter : public QObject, public CryptoNote::IWalletLegacyObserver {
   Q_OBJECT
@@ -81,20 +89,20 @@ public:
   std::vector<CryptoNote::TransactionOutputInformation> getUnlockedOutputs();
   std::vector<CryptoNote::TransactionSpentOutputInformation> getSpentOutputs();
 
-  void sendTransaction(const std::vector<CryptoNote::WalletLegacyTransfer>& _transfers, quint64 _fee);
-  void sendTransactionWithSeed(const CryptoPQ::SeedMaster& _seedMaster,
-                               const std::vector<CryptoNote::WalletLegacyTransfer>& _transfers,
-                               quint64 _fee);
+  bool isWalletOperationInProgress() const;
+  bool requestSendPreflight(quint64 fee, bool manualFee, quint64 amount,
+                            QObject* receiver,
+                            std::function<void(SendPreflightResult)> completion);
+  bool requestSendPasswordCheck(QString password, QObject* receiver,
+                                std::function<void(bool)> completion);
+  bool requestSend(std::vector<CryptoNote::WalletLegacyTransfer> transfers,
+                   quint64 fee, bool prepareOnly, const CryptoPQ::SeedMaster* seed,
+                   QObject* receiver, std::function<void(QString, QString)> completion);
   // Executes exactly one useful self-consolidation batch. Automatic mode is
   // scheduled separately and never bypasses protected-spend authorization.
   void consolidatePqOutputs(WId _parentWindow, bool _automatic);
   void dismissPqConsolidationSuggestion();
   void reevaluatePqConsolidation();
-  QString prepareRawTransaction(const std::vector<CryptoNote::WalletLegacyTransfer>& _transfers,
-                                quint64 _fee, QString* _errorText = nullptr);
-  QString prepareRawTransactionWithSeed(const CryptoPQ::SeedMaster& _seedMaster,
-                                        const std::vector<CryptoNote::WalletLegacyTransfer>& _transfers,
-                                        quint64 _fee, QString* _errorText = nullptr);
 
   enum class AccountRegistrationMode {
     Free,
@@ -167,6 +175,10 @@ private:
   Tools::wallet_rpc_server* m_wallet_rpc;
   std::unique_ptr<System::Dispatcher> m_rpcDispatcher;
   QMutex m_mutex;
+  WalletOperationRunner m_walletOperation;
+  bool m_walletClosing = false;
+  bool m_saveAfterWalletOperation = false;
+  bool m_consolidationCheckDeferred = false;
   std::atomic<bool> m_isBackupInProgress;
   std::atomic<quint64> m_saveGeneration;
   std::atomic<quint64> m_activeSaveGeneration;
@@ -234,7 +246,9 @@ private:
   void runWalletRpc();
   void stopWalletRpc();
   void doRegisterAccountNumber(AccountRegistrationMode _mode);
-  void sendTransactionImpl(const CryptoPQ::SeedMaster* _seedMaster,
+  bool startWalletOperation(WalletOperationRunner::Task work,
+                            WalletOperationRunner::Task complete = {});
+  QString sendTransactionImpl(const CryptoPQ::SeedMaster* _seedMaster,
                            const std::vector<CryptoNote::WalletLegacyTransfer>& _transfers,
                            quint64 _fee);
   void schedulePqConsolidationCheck(bool _force = false);

@@ -9,6 +9,8 @@
 
 #include <QFrame>
 
+#include <memory>
+
 #include <IWallet.h>
 #include <IWalletLegacy.h>
 #include "SendGlassFrame.h"
@@ -20,6 +22,7 @@ namespace Ui {
 namespace WalletGui {
 
 class TransferFrame;
+enum class SendPreflightResult;
 
 class SendFrame : public QFrame {
   Q_OBJECT
@@ -38,19 +41,27 @@ private:
   QList<TransferFrame*> m_transfers;
   SendGlassFrame* m_glassFrame;
 
-  quint64 m_totalAmount = 0;
+  struct PendingSend;
 
-  void sendTransactionCompleted(CryptoNote::TransactionId _id, bool _error, const QString& _error_text);
+  std::shared_ptr<const PendingSend> m_pendingSend;
+
+  void setPendingSend(std::shared_ptr<const PendingSend> _request);
+  void finishPreflight(const std::shared_ptr<const PendingSend>& _request,
+                       SendPreflightResult _result);
+  void confirmSend(const std::shared_ptr<const PendingSend>& _request);
+  void finishSend(const std::shared_ptr<const PendingSend>& _request,
+                  const QString& _rawTransaction, const QString& _error);
+  void showSendError(const QString& _error);
+  void showWalletBusy();
   void walletActualBalanceUpdated(quint64 _balance);
   void walletSynchronized(int _error, const QString& _error_text);
   void walletSynchronizationInProgress(quint64 _current, quint64 _total);
-  double getMinimalFee();
+  void refreshMinimumFee();
   quint64 getFee();
   void reset();
 
   Q_SLOT void addRecipientClicked();
   Q_SLOT void clearAllClicked();
-  Q_SLOT void amountValueChanged();
   Q_SLOT void sendClicked();
   Q_SLOT void advancedClicked(bool _show);
   Q_SLOT void dontRelayToggled(bool _dontRelay);

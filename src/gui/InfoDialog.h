@@ -7,6 +7,7 @@
 #include <QDialog>
 #include <QMenu>
 #include <QModelIndex>
+#include <QTimer>
 
 namespace Ui {
 class InfoDialog;
@@ -30,12 +31,16 @@ public Q_SLOTS:
   void copyIdClicked();
 
 protected:
-  void timerEvent(QTimerEvent* _event) Q_DECL_OVERRIDE;
+  void showEvent(QShowEvent* _event) Q_DECL_OVERRIDE;
+  void hideEvent(QHideEvent* _event) Q_DECL_OVERRIDE;
 
 private:
   QScopedPointer<Ui::InfoDialog> m_ui;
   QMenu* m_contextMenu;
-  int m_refreshTimerId;
+  QTimer m_freshnessTimer;
+
+  void updateStatus();
+  void updateHeight();
 };
 
 }

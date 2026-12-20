@@ -3,9 +3,12 @@
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <limits>
+
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
+#include <QEventLoop>
 #include <QTimer>
 #include <QUrl>
 
@@ -13,6 +16,7 @@
 #include <boost/program_options.hpp>
 
 #include "CryptoNoteCore/CoreConfig.h"
+#include "crypto/crypto.h"
 #include "CurrencyAdapter.h"
 #include "LoggerAdapter.h"
 #include "NodeAdapter.h"
@@ -31,6 +35,37 @@ std::vector<std::string> convertStringListToVector(const QStringList& list) {
   }
 
   return result;
+}
+
+struct AccountRegistration {
+  bool registered = false;
+  uint32_t blockHeight = 0;
+  uint32_t txIndex = 0;
+};
+
+struct AccountResolution {
+  bool found = false;
+  std::string viewPubHex;
+  std::string spendPubHex;
+};
+
+template<class Result, class Lookup, class Completion>
+void postLookup(NodeReadWorker& worker, QObject& receiver, Node& node, Lookup lookup, Completion complete) {
+  worker.post([&receiver, &node, lookup = std::move(lookup), complete = std::move(complete)] {
+    auto result = std::make_shared<Result>();
+    const auto deliver = [&receiver, result, complete](std::error_code error) {
+      QMetaObject::invokeMethod(&receiver, [result, complete, error] {
+        complete(error, *result);
+      }, Qt::QueuedConnection);
+    };
+    try {
+      lookup(node, *result, deliver);
+    } catch (const std::system_error& error) {
+      deliver(error.code());
+    } catch (const std::exception&) {
+      deliver(make_error_code(CryptoNote::error::INTERNAL_WALLET_ERROR));
+    }
+  });
 }
 
 }
@@ -87,8 +122,14 @@ NodeAdapter& NodeAdapter::instance() {
   return inst;
 }
 
-NodeAdapter::NodeAdapter() : QObject(), m_node(nullptr), m_nodeInitializerThread(), m_nodeInitializer(new InProcessNodeInitializer), m_finalityForkActive(false) {
+NodeAdapter::NodeAdapter() : QObject(), m_node(nullptr), m_nodeInitializerThread(), m_nodeInitializer(new InProcessNodeInitializer) {
   m_nodeInitializer->moveToThread(&m_nodeInitializerThread);
+  connect(&m_statusTimer, &QTimer::timeout, this, [this] {
+    requestStatusRefresh();
+    if (m_infoVisible && getNodeType() == NodeType::IN_PROCESS) {
+      requestPeerRefresh();
+    }
+  });
 
   qRegisterMetaType<CryptoNote::CoreConfig>("CryptoNote::CoreConfig");
   qRegisterMetaType<CryptoNote::NetNodeConfig>("CryptoNote::NetNodeConfig");
@@ -98,21 +139,12 @@ NodeAdapter::NodeAdapter() : QObject(), m_node(nullptr), m_nodeInitializerThread
   connect(m_nodeInitializer, &InProcessNodeInitializer::nodeInitCompletedSignal, this, &NodeAdapter::nodeInitCompletedSignal, Qt::QueuedConnection);
   connect(this, &NodeAdapter::initNodeSignal, m_nodeInitializer, &InProcessNodeInitializer::start, Qt::QueuedConnection);
   connect(this, &NodeAdapter::deinitNodeSignal, m_nodeInitializer, &InProcessNodeInitializer::stop, Qt::QueuedConnection);
-
-  // First-seen finality is a rare, non-urgent event, so a slow poll is plenty.
-  // Runs on the GUI thread, same as the other node status getters.
-  QTimer* finalityPollTimer = new QTimer(this);
-  finalityPollTimer->setInterval(15000);
-  connect(finalityPollTimer, &QTimer::timeout, this, &NodeAdapter::pollFinalityForkState);
-  finalityPollTimer->start();
 }
 
-NodeAdapter::~NodeAdapter() {
-}
+NodeAdapter::~NodeAdapter() = default;
 
 quintptr NodeAdapter::getPeerCount() {
-  Q_ASSERT(m_node != nullptr);
-  return m_node->getPeerCount();
+  return m_peerStatus.peerCount;
 }
 
 CryptoNote::IWalletLegacy* NodeAdapter::createWallet() const {
@@ -121,15 +153,16 @@ CryptoNote::IWalletLegacy* NodeAdapter::createWallet() const {
 }
 
 bool NodeAdapter::isTrustedResolver() const {
-  return m_node != nullptr && m_node->isTrustedResolver();
+  return !m_stopping && m_node != nullptr && m_node->isTrustedResolver();
 }
 
 NodeType NodeAdapter::getNodeType() const {
-  return m_node == nullptr ? NodeType::UNKNOWN : m_node->getNodeType();
+  return m_stopping || m_node == nullptr ? NodeType::UNKNOWN : m_node->getNodeType();
 }
 
 bool NodeAdapter::init() {
   Q_ASSERT(m_node == nullptr);
+  m_stopping = false;
 
   QString connection = Settings::instance().getConnection();
 
@@ -158,6 +191,7 @@ bool NodeAdapter::init() {
     waitLoop.exec();
     if (initTimer.isActive()) {
       initTimer.stop();
+      startStatusUpdates();
       Q_EMIT nodeInitCompletedSignal();
       return true;
     }
@@ -181,6 +215,7 @@ bool NodeAdapter::init() {
     waitLoop.exec();
     if (initTimer.isActive()) {
       initTimer.stop();
+      startStatusUpdates();
       Q_EMIT nodeInitCompletedSignal();
       return true;
     }
@@ -204,6 +239,7 @@ bool NodeAdapter::init() {
     waitLoop.exec();
     if (initTimer.isActive()) {
       initTimer.stop();
+      startStatusUpdates();
       Q_EMIT nodeInitCompletedSignal();
       return true;
     }
@@ -214,90 +250,67 @@ bool NodeAdapter::init() {
 
   }
 
+  startStatusUpdates();
   return true;
 }
 
 quint64 NodeAdapter::getLastKnownBlockHeight() const {
-  Q_CHECK_PTR(m_node);
-  return m_node->getLastKnownBlockHeight();
+  return m_status.knownHeight;
 }
 
 quint64 NodeAdapter::getLastLocalBlockHeight() const {
-  Q_CHECK_PTR(m_node);
-  return m_node->getLastLocalBlockHeight();
+  return m_status.header.index;
 }
 
 QDateTime NodeAdapter::getLastLocalBlockTimestamp() const {
-  Q_CHECK_PTR(m_node);
-  return QDateTime::fromSecsSinceEpoch(m_node->getLastLocalBlockTimestamp(), Qt::UTC);
+  return m_status.initialized ? QDateTime::fromSecsSinceEpoch(m_status.header.timestamp, Qt::UTC) : QDateTime();
 }
 
 quint64 NodeAdapter::getDifficulty() {
-  Q_CHECK_PTR(m_node);
-  return m_node->getDifficulty();
-}
-
-quint64 NodeAdapter::getNextReward() {
-  Q_CHECK_PTR(m_node);
-  return m_node->getNextReward();
+  return m_status.difficulty;
 }
 
 quint64 NodeAdapter::getTxCount() {
-  Q_CHECK_PTR(m_node);
-  return m_node->getTxCount();
+  return m_status.txCount;
 }
 
 quint64 NodeAdapter::getTxPoolSize() {
-  Q_CHECK_PTR(m_node);
-  return m_node->getTxPoolSize();
+  return m_status.txPoolSize;
 }
 
 quint64 NodeAdapter::getAltBlocksCount() {
-  Q_CHECK_PTR(m_node);
-  return m_node->getAltBlocksCount();
+  return m_status.altBlocksCount;
 }
 
 bool NodeAdapter::isFinalityForkActive() {
-  return m_node == nullptr ? false : m_node->isFinalityForkActive();
-}
-
-void NodeAdapter::pollFinalityForkState() {
-  if (m_node == nullptr) {
-    return;
-  }
-  bool active = m_node->isFinalityForkActive();
-  if (active != m_finalityForkActive) {
-    m_finalityForkActive = active;
-    Q_EMIT finalityForkStateChangedSignal(active);
-  }
+  return m_status.finalityForkActive;
 }
 
 quint64 NodeAdapter::getConnectionsCount() {
-  Q_CHECK_PTR(m_node);
-  return m_node->getConnectionsCount();
+  return m_connectionCount.load();
 }
 
 quint64 NodeAdapter::getOutgoingConnectionsCount() {
-  Q_CHECK_PTR(m_node);
-  return m_node->getOutgoingConnectionsCount();
+  return m_peerStatus.outgoingConnectionsCount;
 }
 
 quint64 NodeAdapter::getIncomingConnectionsCount() {
-  Q_CHECK_PTR(m_node);
-  return m_node->getIncomingConnectionsCount();
+  return m_peerStatus.incomingConnectionsCount;
 }
 
 quint64 NodeAdapter::getWhitePeerlistSize() {
-  Q_CHECK_PTR(m_node);
-  return m_node->getWhitePeerlistSize();
+  return m_peerStatus.whitePeerlistSize;
 }
 
 quint64 NodeAdapter::getGreyPeerlistSize() {
-  Q_CHECK_PTR(m_node);
-  return m_node->getGreyPeerlistSize();
+  return m_peerStatus.greyPeerlistSize;
 }
 
 quint64 NodeAdapter::getMinimalFee() const {
+  return m_status.initialized ? m_status.minimumFee : CurrencyAdapter::instance().getMinimumFee();
+}
+
+quint64 NodeAdapter::getCurrentMinimalFee() const {
   Q_CHECK_PTR(m_node);
   return m_node->getMinimalFee();
 }
@@ -308,18 +321,190 @@ CryptoNote::BlockHeaderInfo NodeAdapter::getLastLocalBlockHeaderInfo() {
 }
 
 uint8_t NodeAdapter::getCurrentBlockMajorVersion() {
-  Q_CHECK_PTR(m_node);
-  return m_node->getCurrentBlockMajorVersion();
+  return m_status.header.majorVersion;
 }
 
 quint64 NodeAdapter::getAlreadyGeneratedCoins() {
-  Q_CHECK_PTR(m_node);
-  return m_node->getAlreadyGeneratedCoins();
+  return m_status.alreadyGeneratedCoins;
 }
 
-std::vector<CryptoNote::p2pConnection> NodeAdapter::getConnections() {
-  Q_CHECK_PTR(m_node);
-  return m_node->getConnections();
+const std::vector<CryptoNote::p2pConnection>& NodeAdapter::getConnections() const {
+  return m_peerStatus.connections;
+}
+
+void NodeAdapter::setInfoVisible(bool _visible) {
+  if (_visible == m_infoVisible) {
+    return;
+  }
+  m_infoVisible = _visible;
+  if (m_statusRunning) {
+    m_statusTimer.start(m_infoVisible ? 1000 : 15000);
+    if (m_infoVisible) {
+      requestStatusRefresh();
+      requestPeerRefresh();
+    }
+  }
+}
+
+qint64 NodeAdapter::infoStatusAge() const {
+  return m_infoStatusAge.isValid() ? m_infoStatusAge.elapsed() : -1;
+}
+
+void NodeAdapter::startStatusUpdates() {
+  m_statusRunning = true;
+  m_statusTimer.start(m_infoVisible ? 1000 : 15000);
+  requestStatusRefresh();
+  requestPeerRefresh();
+}
+
+void NodeAdapter::stopStatusUpdates() {
+  m_statusTimer.stop();
+  m_statusRunning = false;
+  ++m_statusGeneration;
+  m_statusInFlight = false;
+  m_statusPending = false;
+  m_peersInFlight = false;
+  m_peersPending = false;
+  m_status = {};
+  m_peerStatus = {};
+  m_infoStatusAge.invalidate();
+  m_connectionCount.store(0);
+
+  // Finish calls that borrowed the node before its owner begins shutdown.
+  // Keep processing GUI events while an outstanding Core read finishes.
+  m_statusReader.drain();
+}
+
+void NodeAdapter::requestStatusRefresh() {
+  if (!m_statusRunning) {
+    return;
+  }
+  if (m_statusInFlight) {
+    m_statusPending = true;
+    return;
+  }
+  m_statusInFlight = true;
+  auto* node = m_node;
+  const auto generation = m_statusGeneration;
+  const bool includeDetails = m_infoVisible;
+  const auto previous = m_status;
+  m_statusReader.post([this, node, generation, includeDetails, previous] {
+    std::optional<Status> status;
+    try {
+      auto next = previous;
+      next.header = node->getLastLocalBlockHeaderInfo();
+      next.knownHeight = node->getLastKnownBlockHeight();
+      const bool embedded = node->getNodeType() == NodeType::IN_PROCESS;
+      // Before the first peer, the embedded protocol has no observed height.
+      // InProcessNode subtracts one from that unsigned zero.
+      if (embedded && next.knownHeight == std::numeric_limits<uint32_t>::max()) {
+        next.knownHeight = next.header.index;
+      }
+      const bool tipChanged = !previous.initialized || next.header.hash != previous.header.hash;
+      if (tipChanged || !embedded) {
+        next.minimumFee = node->getMinimalFee();
+        next.difficulty = node->getDifficulty();
+      }
+      next.finalityForkActive = node->isFinalityForkActive();
+      if (includeDetails) {
+        next.txCount = node->getTxCount();
+        next.txPoolSize = node->getTxPoolSize();
+        next.altBlocksCount = node->getAltBlocksCount();
+        next.alreadyGeneratedCoins = node->getAlreadyGeneratedCoins();
+      }
+      // The header can advance during the read. Let the next notification or
+      // poll refresh it instead of publishing fields from different tips.
+      if (next.header.hash == node->getLastLocalBlockHeaderInfo().hash) {
+        next.initialized = true;
+        status = std::move(next);
+      }
+    } catch (const std::exception&) {
+      // Keep the last snapshot until the node can answer a full read.
+    }
+    QMetaObject::invokeMethod(this, [this, generation, includeDetails, status = std::move(status)]() mutable {
+      applyStatus(std::move(status), generation, includeDetails);
+    }, Qt::QueuedConnection);
+  });
+}
+
+void NodeAdapter::applyStatus(std::optional<Status> _status, quint64 _generation, bool _includesInfo) {
+  if (_generation != m_statusGeneration) {
+    return;
+  }
+  m_statusInFlight = false;
+  if (_status) {
+    const bool localChanged = !m_status.initialized || _status->header.hash != m_status.header.hash;
+    const bool knownChanged = !m_status.initialized || _status->knownHeight != m_status.knownHeight;
+    const bool finalityChanged = _status->finalityForkActive != m_status.finalityForkActive;
+    m_status = std::move(*_status);
+    if (_includesInfo) {
+      m_infoStatusAge.start();
+    }
+    if (localChanged) {
+      Q_EMIT localBlockchainUpdatedSignal(m_status.header.index);
+    }
+    if (knownChanged) {
+      Q_EMIT lastKnownBlockHeightUpdatedSignal(m_status.knownHeight);
+      if (m_infoVisible) {
+        requestPeerRefresh();
+      }
+    }
+    if (finalityChanged) {
+      Q_EMIT finalityForkStateChangedSignal(m_status.finalityForkActive);
+    }
+    Q_EMIT nodeStatusUpdatedSignal();
+  }
+  if (m_statusPending) {
+    m_statusPending = false;
+    requestStatusRefresh();
+  }
+}
+
+void NodeAdapter::requestPeerRefresh() {
+  if (!m_statusRunning) {
+    return;
+  }
+  if (m_peersInFlight) {
+    m_peersPending = true;
+    return;
+  }
+  m_peersInFlight = true;
+  auto* node = m_node;
+  const auto generation = m_statusGeneration;
+  const bool includeDetails = m_infoVisible;
+  m_statusReader.post([this, node, generation, includeDetails] {
+    const auto deliver = [this, generation](std::optional<NodePeerStatus> status) {
+      QMetaObject::invokeMethod(this, [this, generation, status = std::move(status)]() mutable {
+        applyPeerStatus(std::move(status), generation);
+      }, Qt::QueuedConnection);
+    };
+    try {
+      node->requestPeerStatus(includeDetails, deliver);
+    } catch (const std::exception&) {
+      deliver(std::nullopt);
+    }
+  });
+}
+
+void NodeAdapter::applyPeerStatus(std::optional<NodePeerStatus> _status, quint64 _generation) {
+  if (_generation != m_statusGeneration) {
+    return;
+  }
+  m_peersInFlight = false;
+  if (_status) {
+    const bool countChanged = _status->peerCount != m_peerStatus.peerCount ||
+      _status->connectionsCount != m_peerStatus.connectionsCount;
+    m_peerStatus = std::move(*_status);
+    m_connectionCount.store(m_peerStatus.connectionsCount);
+    if (countChanged) {
+      Q_EMIT peerCountUpdatedSignal(m_peerStatus.peerCount);
+    }
+    Q_EMIT peerStatusUpdatedSignal();
+  }
+  if (m_peersPending) {
+    m_peersPending = false;
+    requestPeerRefresh();
+  }
 }
 
 bool NodeAdapter::startMining(const CryptoPQ::KemPublicKey& viewPub, const CryptoPQ::DsaPublicKey& spendPub, const CryptoPQ::DsaSecretKey& spendSk, size_t threadCount) {
@@ -344,13 +529,29 @@ quint64 NodeAdapter::getHashRate() {
 
 
 void NodeAdapter::peerCountUpdated(Node& _node, size_t _count) {
-  Q_UNUSED(_node);
-  Q_EMIT peerCountUpdatedSignal(_count);
+  QMetaObject::invokeMethod(this, [this, node = &_node, _count] {
+    if (m_stopping || node != m_node) {
+      return;
+    }
+    if (m_statusRunning) {
+      requestPeerRefresh();
+    } else {
+      Q_EMIT peerCountUpdatedSignal(_count);
+    }
+  }, Qt::QueuedConnection);
 }
 
 void NodeAdapter::localBlockchainUpdated(Node& _node, uint64_t _height) {
-  Q_UNUSED(_node);
-  Q_EMIT localBlockchainUpdatedSignal(_height);
+  QMetaObject::invokeMethod(this, [this, node = &_node, _height] {
+    if (m_stopping || node != m_node) {
+      return;
+    }
+    if (m_statusRunning) {
+      requestStatusRefresh();
+    } else {
+      Q_EMIT localBlockchainUpdatedSignal(_height);
+    }
+  }, Qt::QueuedConnection);
 }
 
 void NodeAdapter::blockFoundByMiner(Node& _node, uint64_t _reward) {
@@ -359,8 +560,16 @@ void NodeAdapter::blockFoundByMiner(Node& _node, uint64_t _reward) {
 }
 
 void NodeAdapter::lastKnownBlockHeightUpdated(Node& _node, uint64_t _height) {
-  Q_UNUSED(_node);
-  Q_EMIT lastKnownBlockHeightUpdatedSignal(_height);
+  QMetaObject::invokeMethod(this, [this, node = &_node, _height] {
+    if (m_stopping || node != m_node) {
+      return;
+    }
+    if (m_statusRunning) {
+      requestStatusRefresh();
+    } else {
+      Q_EMIT lastKnownBlockHeightUpdatedSignal(_height);
+    }
+  }, Qt::QueuedConnection);
 }
 
 void NodeAdapter::connectionStatusUpdated(bool _connected) {
@@ -377,26 +586,27 @@ bool NodeAdapter::initInProcessNode() {
   CryptoNote::CoreConfig coreConfig = makeCoreConfig();
   CryptoNote::NetNodeConfig netNodeConfig = makeNetNodeConfig();
   CryptoNote::RpcServerConfig rpcServerConfig = makeRpcServerConfig();
-  Q_EMIT initNodeSignal(&m_node, &CurrencyAdapter::instance().getCurrency(), this, &LoggerAdapter::instance().getLoggerManager(), coreConfig, netNodeConfig, rpcServerConfig);
   QEventLoop waitLoop;
   connect(m_nodeInitializer, &InProcessNodeInitializer::nodeInitCompletedSignal, &waitLoop, &QEventLoop::quit);
   connect(m_nodeInitializer, &InProcessNodeInitializer::nodeInitFailedSignal, &waitLoop, &QEventLoop::exit);
+  Q_EMIT initNodeSignal(&m_node, &CurrencyAdapter::instance().getCurrency(), this, &LoggerAdapter::instance().getLoggerManager(), coreConfig, netNodeConfig, rpcServerConfig);
   if (waitLoop.exec() != 0) {
     return false;
   }
 
-  Q_EMIT localBlockchainUpdatedSignal(getLastLocalBlockHeight());
-  Q_EMIT lastKnownBlockHeightUpdatedSignal(getLastKnownBlockHeight());
+  startStatusUpdates();
   return true;
 }
 
 void NodeAdapter::deinit() {
-  if (m_node != nullptr) {
+  if (!m_stopping && m_node != nullptr) {
+    m_stopping = true;
+    stopStatusUpdates();
     if (m_nodeInitializerThread.isRunning()) {
-      m_nodeInitializer->stop(&m_node);
       QEventLoop waitLoop;
       connect(m_nodeInitializer, &InProcessNodeInitializer::nodeDeinitCompletedSignal, &waitLoop, &QEventLoop::quit, Qt::QueuedConnection);
-      waitLoop.exec();
+      m_nodeInitializer->stop(&m_node);
+      waitLoop.exec(QEventLoop::ExcludeUserInputEvents);
       m_nodeInitializerThread.quit();
       m_nodeInitializerThread.wait();
     } else {
@@ -512,14 +722,48 @@ System::Dispatcher &NodeAdapter::getDispatcher() {
 
 void NodeAdapter::getPqAccount(const std::string& viewPubHex, const std::string& spendPubHex, bool& registered,
                                uint32_t& blockHeight, uint32_t& txIndex, const std::function<void(std::error_code)>& callback) {
-  Q_CHECK_PTR(m_node);
-  m_node->getPqAccount(viewPubHex, spendPubHex, registered, blockHeight, txIndex, callback);
+  if (!m_statusRunning) {
+    callback(std::make_error_code(std::errc::operation_canceled));
+    return;
+  }
+  const auto generation = m_statusGeneration;
+  postLookup<AccountRegistration>(m_statusReader, *this, *m_node,
+    [viewPubHex, spendPubHex](Node& node, AccountRegistration& result, const auto& done) {
+      node.getPqAccount(viewPubHex, spendPubHex, result.registered, result.blockHeight, result.txIndex, done);
+    },
+    [this, generation, &registered, &blockHeight, &txIndex, callback](std::error_code error, const AccountRegistration& result) {
+      if (generation == m_statusGeneration) {
+        registered = result.registered;
+        blockHeight = result.blockHeight;
+        txIndex = result.txIndex;
+        callback(error);
+      } else {
+        callback(std::make_error_code(std::errc::operation_canceled));
+      }
+    });
 }
 
 void NodeAdapter::resolvePqAccount(uint32_t blockHeight, uint32_t txIndex, bool& found,
                                    std::string& viewPubHex, std::string& spendPubHex, const std::function<void(std::error_code)>& callback) {
-  Q_CHECK_PTR(m_node);
-  m_node->resolvePqAccount(blockHeight, txIndex, found, viewPubHex, spendPubHex, callback);
+  if (!m_statusRunning) {
+    callback(std::make_error_code(std::errc::operation_canceled));
+    return;
+  }
+  const auto generation = m_statusGeneration;
+  postLookup<AccountResolution>(m_statusReader, *this, *m_node,
+    [blockHeight, txIndex](Node& node, AccountResolution& result, const auto& done) {
+      node.resolvePqAccount(blockHeight, txIndex, result.found, result.viewPubHex, result.spendPubHex, done);
+    },
+    [this, generation, &found, &viewPubHex, &spendPubHex, callback](std::error_code error, const AccountResolution& result) {
+      if (generation == m_statusGeneration) {
+        found = result.found;
+        viewPubHex = result.viewPubHex;
+        spendPubHex = result.spendPubHex;
+        callback(error);
+      } else {
+        callback(std::make_error_code(std::errc::operation_canceled));
+      }
+    });
 }
 
 }

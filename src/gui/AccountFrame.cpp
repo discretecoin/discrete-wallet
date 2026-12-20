@@ -4,6 +4,7 @@
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <QPointer>
 #include <QAction>
 #include <QClipboard>
 #include <QEvent>
@@ -357,8 +358,12 @@ void AccountFrame::fetchAccountNumber(const QString& _address) {
     return;
   }
 
+  const QPointer<AccountFrame> self(this);
   NodeAdapter::instance().getPqAccount(viewPubHex.toStdString(), spendPubHex.toStdString(), *registered, *blockHeight, *txIndex,
-    [this, registered, blockHeight, txIndex, requestedAddress, fingerprint](std::error_code ec) {
+    [this, self, registered, blockHeight, txIndex, requestedAddress, fingerprint](std::error_code ec) {
+      if (!self) {
+        return;
+      }
       QMetaObject::invokeMethod(this, [this, ec, registered, blockHeight, txIndex, requestedAddress, fingerprint]() {
         if (WalletAdapter::instance().getAddress() != requestedAddress) {
           m_accountNumberFetchInProgress = false;

@@ -23,7 +23,7 @@ public:
     ROLE_STATE = Qt::UserRole, ROLE_ID, ROLE_HOST, ROLE_PORT, ROLE_START, ROLE_VERSION, ROLE_IS_INCOMING, ROLE_HEIGHT, ROLE_LAST_RESPONSE_HEIGHT
   };
 
-  static ConnectionsModel& instance();
+  explicit ConnectionsModel(QObject* _parent);
   int columnCount(const QModelIndex& _parent = QModelIndex()) const Q_DECL_OVERRIDE;
   QVariant data(const QModelIndex& _index, int _role = Qt::DisplayRole) const Q_DECL_OVERRIDE;
   Qt::ItemFlags flags(const QModelIndex& _index) const Q_DECL_OVERRIDE;
@@ -35,9 +35,6 @@ public:
   void refreshConnections();
 
 private:
-  ConnectionsModel();
-  ~ConnectionsModel();
-
   std::vector<CryptoNote::p2pConnection> m_connections;
 };
 

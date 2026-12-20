@@ -6,6 +6,7 @@
 
 #include <QApplication>
 #include <QClipboard>
+#include <QPointer>
 #include <QRegularExpression>
 
 #include "TransferFrame.h"
@@ -25,6 +26,8 @@ Q_DECL_CONSTEXPR quint32 ADDRESS_INPUT_INTERVAL = 1500;
 
 TransferFrame::TransferFrame(QWidget* _parent) : QFrame(_parent), m_ui(new Ui::TransferFrame), m_accountNumberInputTimer(-1) {
   m_ui->setupUi(this);
+  connect(m_ui->m_addressEdit, &QLineEdit::textChanged, this,
+          [this] { ++m_addressRevision; });
   setAttribute(Qt::WA_DeleteOnClose);
   m_ui->m_amountCurrencyLabel->setText(CurrencyAdapter::instance().getCurrencyTicker().toUpper());
 }
@@ -140,27 +143,30 @@ void TransferFrame::resolveAccountNumber(const QString& _input) {
   // number again to the real keys (see WalletLegacy::sendTransaction /
   // PqRecipient), and validateAddress() accepts account numbers directly. So
   // the H-I-A-C / H-I-A-T-C string stays in the field and is sent as-is.
-  auto found = std::make_shared<bool>(false);
-  auto viewPubHex = std::make_shared<std::string>();
-  auto spendPubHex = std::make_shared<std::string>();
+  const auto found = std::make_shared<bool>(false);
+  const auto viewPubHex = std::make_shared<std::string>();
+  const auto spendPubHex = std::make_shared<std::string>();
+  const QPointer<TransferFrame> receiver(this);
+  const quint64 revision = m_addressRevision;
 
-  NodeAdapter::instance().resolvePqAccount(acct.blockHeight, acct.txIndex, *found, *viewPubHex, *spendPubHex,
-    [this, _input, found](std::error_code ec) {
-      QMetaObject::invokeMethod(this, [this, _input, ec, found]() {
-        // A newer edit may have changed the field since this lookup started.
-        if (m_ui->m_addressEdit->text().trimmed() != _input) {
+  NodeAdapter::instance().resolvePqAccount(
+      acct.blockHeight, acct.txIndex, *found, *viewPubHex, *spendPubHex,
+      [receiver, revision, _input, found, viewPubHex, spendPubHex](std::error_code ec) {
+        if (!receiver || receiver->m_addressRevision != revision ||
+            receiver->m_ui->m_addressEdit->text().trimmed() != _input ||
+            ec == std::errc::operation_canceled) {
           return;
         }
+        auto* label = receiver->m_ui->m_addressStatusLabel;
         if (!ec && *found) {
-          m_ui->m_addressStatusLabel->setStyleSheet(QStringLiteral("color:#5FE29F;"));
-          m_ui->m_addressStatusLabel->setText(tr("Account number found"));
+          label->setStyleSheet(QStringLiteral("color:#5FE29F;"));
+          label->setText(tr("Account number found"));
         } else {
-          m_ui->m_addressStatusLabel->setStyleSheet(QStringLiteral("color:#D96A73;"));
-          m_ui->m_addressStatusLabel->setText(tr("Account number not found"));
+          label->setStyleSheet(QStringLiteral("color:#D96A73;"));
+          label->setText(tr("Account number not found"));
         }
-        m_ui->m_addressStatusLabel->show();
-      }, Qt::QueuedConnection);
-    });
+        label->show();
+      });
 }
 
 void TransferFrame::setAddress(QString _address) {

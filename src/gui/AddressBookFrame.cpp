@@ -4,6 +4,7 @@
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <QPointer>
 #include <QApplication>
 #include <QClipboard>
 #include <QMessageBox>
@@ -165,8 +166,12 @@ void AddressBookFrame::copyAccountNumberClicked() {
   auto blockHeight = std::make_shared<uint32_t>(0);
   auto txIndex = std::make_shared<uint32_t>(0);
 
+  const QPointer<AddressBookFrame> self(this);
   NodeAdapter::instance().getPqAccount(viewPubHex, spendPubHex, *registered, *blockHeight, *txIndex,
-    [this, registered, blockHeight, txIndex, fingerprint, viewPubHex, spendPubHex](std::error_code ec) {
+    [this, self, registered, blockHeight, txIndex, fingerprint, viewPubHex, spendPubHex](std::error_code ec) {
+      if (!self || ec == std::errc::operation_canceled) {
+        return;
+      }
       if (ec || !*registered) {
         QMetaObject::invokeMethod(this, [this]() {
           QMessageBox::information(this, tr("Account Number"), tr("No account number registered for this address."));
@@ -185,8 +190,11 @@ void AddressBookFrame::copyAccountNumberClicked() {
       auto resolvedSpendPubHex = std::make_shared<std::string>();
       NodeAdapter::instance().resolvePqAccount(*blockHeight, *txIndex, *found,
         *resolvedViewPubHex, *resolvedSpendPubHex,
-        [this, found, resolvedViewPubHex, resolvedSpendPubHex, blockHeight, txIndex,
+        [this, self, found, resolvedViewPubHex, resolvedSpendPubHex, blockHeight, txIndex,
          fingerprint, viewPubHex, spendPubHex](std::error_code resolveError) {
+          if (!self || resolveError == std::errc::operation_canceled) {
+            return;
+          }
           const bool matches = !resolveError && *found &&
             *resolvedViewPubHex == viewPubHex && *resolvedSpendPubHex == spendPubHex;
           QMetaObject::invokeMethod(this, [this, matches, blockHeight, txIndex, fingerprint]() {

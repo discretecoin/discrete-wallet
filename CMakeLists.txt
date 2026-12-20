@@ -665,6 +665,16 @@ target_link_libraries(${PROJECT_NAME} Qt6::Core Qt6::Widgets Qt6::Gui Qt6::Netwo
 
 include(CTest)
 if (BUILD_TESTING)
+  add_executable(WalletGuiResponsivenessTests
+    tests/WalletGuiResponsivenessTests.cpp
+    src/WalletOperationRunner.h
+  )
+  target_include_directories(WalletGuiResponsivenessTests PRIVATE src)
+  target_link_libraries(WalletGuiResponsivenessTests Qt6::Core Qt6::Widgets)
+  add_test(NAME WalletGuiResponsivenessTests COMMAND WalletGuiResponsivenessTests)
+  set_tests_properties(WalletGuiResponsivenessTests PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 25)
+
   add_executable(WebsiteLoginIntegration EXCLUDE_FROM_ALL tests/WebsiteLoginIntegration.cpp src/gui/WebsiteLoginDialog.cpp src/gui/WebsiteLoginDialog.h)
   target_include_directories(WebsiteLoginIntegration PRIVATE src cryptonote/src cryptonote/include)
   target_compile_definitions(WebsiteLoginIntegration PRIVATE DISCRETE_WEBSITE_LOGIN_ORIGIN="http://127.0.0.1:38889")

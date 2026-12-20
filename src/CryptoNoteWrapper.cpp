@@ -4,6 +4,7 @@
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <atomic>
 #include <limits>
 #include <future>
 #include "CryptoNoteWrapper.h"
@@ -191,25 +192,25 @@ public:
     return m_node.getAlreadyGeneratedCoins();
   }
 
-  std::vector<CryptoNote::p2pConnection> getConnections() override {
-    std::vector<CryptoNote::p2pConnection> connections;
-
-    auto getConnectionsCompleted = std::promise<std::error_code>();
-    auto getConnectionsWaitFuture = getConnectionsCompleted.get_future();
-
-    m_node.getConnections(std::ref(connections),
-      [&getConnectionsCompleted](std::error_code ec) {
-      auto detachedPromise = std::move(getConnectionsCompleted);
-      detachedPromise.set_value(ec);
-    });
-
-    std::error_code ec = getConnectionsWaitFuture.get();
-
-    if (ec) {
-     m_logger(Logging::INFO) << "Failed to get connections: " << ec << ", " << ec.message();
+  void requestPeerStatus(bool includeDetails, PeerStatusCallback callback) override {
+    NodePeerStatus status;
+    status.peerCount = getPeerCount();
+    status.connectionsCount = getConnectionsCount();
+    if (!includeDetails) {
+      callback(std::move(status));
+      return;
     }
-
-    return connections;
+    status.outgoingConnectionsCount = getOutgoingConnectionsCount();
+    status.incomingConnectionsCount = getIncomingConnectionsCount();
+    status.whitePeerlistSize = getWhitePeerlistSize();
+    status.greyPeerlistSize = getGreyPeerlistSize();
+    auto response = std::make_shared<NodePeerStatus>(std::move(status));
+    m_node.getConnections(response->connections, [response, callback = std::move(callback)](std::error_code ec) {
+      if (ec) {
+        response->connections.clear();
+      }
+      callback(std::move(*response));
+    });
   }
 
   bool isTrustedResolver() const override {
@@ -324,7 +325,7 @@ public:
   }
 
   ~InprocessNode() override {
-
+    m_peerStatusActive->store(false);
   }
 
   void init(const std::function<void(std::error_code)>& callback) override {
@@ -373,6 +374,7 @@ public:
   }
 
   void deinit() override {
+    m_peerStatusActive->store(false);
     m_nodeServer.sendStopSignal();
   }
 
@@ -473,25 +475,48 @@ public:
     return m_node.getAlreadyGeneratedCoins();
   }
 
-  std::vector<CryptoNote::p2pConnection> getConnections() override {
-    std::vector<CryptoNote::p2pConnection> connections;
-
-    auto getConnectionsCompleted = std::promise<std::error_code>();
-    auto getConnectionsWaitFuture = getConnectionsCompleted.get_future();
-
-    m_node.getConnections(std::ref(connections),
-      [&getConnectionsCompleted](std::error_code ec) {
-      auto detachedPromise = std::move(getConnectionsCompleted);
-      detachedPromise.set_value(ec);
+  void requestPeerStatus(bool includeDetails, PeerStatusCallback callback) override {
+    // The P2P connection table and peer lists belong to the server dispatcher.
+    // The dispatcher can drain queued contexts after the server is destroyed.
+    m_dispatcher.remoteSpawn([this, active = m_peerStatusActive, includeDetails,
+                              callback = std::move(callback)] {
+      if (!active->load()) {
+        return;
+      }
+      try {
+        NodePeerStatus status;
+        status.connectionsCount = getConnectionsCount();
+        status.peerCount = status.connectionsCount;
+        if (includeDetails) {
+          status.outgoingConnectionsCount = getOutgoingConnectionsCount();
+          status.incomingConnectionsCount = status.connectionsCount - status.outgoingConnectionsCount;
+          status.whitePeerlistSize = getWhitePeerlistSize();
+          status.greyPeerlistSize = getGreyPeerlistSize();
+          std::vector<CryptoNote::CryptoNoteConnectionContext> peers;
+          if (!m_protocolHandler.getConnections(peers)) {
+            callback(std::nullopt);
+            return;
+          }
+          status.connections.reserve(peers.size());
+          for (const auto& peer : peers) {
+            CryptoNote::p2pConnection entry;
+            entry.version = peer.version;
+            entry.connection_state = static_cast<CryptoNote::p2pConnection::state>(peer.m_state);
+            entry.connection_id = peer.m_connection_id;
+            entry.remote_ip = peer.m_remote_ip;
+            entry.remote_port = peer.m_remote_port;
+            entry.is_incoming = peer.m_is_income;
+            entry.started = static_cast<uint64_t>(peer.m_started);
+            entry.remote_blockchain_height = peer.m_remote_blockchain_height;
+            entry.last_response_height = peer.m_last_response_height;
+            status.connections.push_back(entry);
+          }
+        }
+        callback(std::move(status));
+      } catch (const std::exception&) {
+        callback(std::nullopt);
+      }
     });
-
-    std::error_code ec = getConnectionsWaitFuture.get();
-
-    if (ec) {
-      m_logger(Logging::INFO) << "Failed to get connections: " << ec << ", " << ec.message();
-    }
-
-    return connections;
   }
 
   // The built-in node is this process. Its answers come from the chain this
@@ -566,6 +591,7 @@ private:
   CryptoNote::CryptoNoteProtocolHandler m_protocolHandler;
   CryptoNote::NodeServer m_nodeServer;
   CryptoNote::InProcessNode m_node;
+  std::shared_ptr<std::atomic_bool> m_peerStatusActive = std::make_shared<std::atomic_bool>(true);
   std::future<bool> m_nodeServerFuture;
   Logging::LoggerRef m_logger;
   CryptoNote::RpcServer* m_rpcServer;

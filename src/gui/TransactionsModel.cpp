@@ -78,6 +78,12 @@ TransactionsModel::TransactionsModel() : QAbstractItemModel() {
   // block, so using that signal here floods the GUI during initial catch-up.
   connect(&WalletAdapter::instance(), &WalletAdapter::walletSynchronizationCompletedSignal, this,
     &TransactionsModel::walletSynchronizationCompleted, Qt::QueuedConnection);
+  // A node snapshot can arrive after the wallet's sync completion signal.
+  connect(&NodeAdapter::instance(), &NodeAdapter::lastKnownBlockHeightUpdatedSignal, this, [this] {
+    if (WalletAdapter::instance().isSynchronized()) {
+      walletSynchronizationCompleted(0, {});
+    }
+  });
   connect(&WalletAdapter::instance(), &WalletAdapter::walletCloseCompletedSignal, this, &TransactionsModel::reset,
     Qt::QueuedConnection);
 }
@@ -423,9 +429,14 @@ QVariant TransactionsModel::getUserRole(const QModelIndex& _index, int _role, Cr
   case ROLE_FEE:
     return static_cast<quint64>(_transaction.fee);
 
-  case ROLE_NUMBER_OF_CONFIRMATIONS:
-    return (_transaction.blockHeight == CryptoNote::WALLET_LEGACY_UNCONFIRMED_TRANSACTION_HEIGHT ? 0 :
-      NodeAdapter::instance().getLastKnownBlockHeight() - _transaction.blockHeight + 1);
+  case ROLE_NUMBER_OF_CONFIRMATIONS: {
+    const quint64 knownHeight = NodeAdapter::instance().getLastKnownBlockHeight();
+    if (_transaction.blockHeight == CryptoNote::WALLET_LEGACY_UNCONFIRMED_TRANSACTION_HEIGHT ||
+        _transaction.blockHeight > knownHeight) {
+      return quint64(0);
+    }
+    return knownHeight - _transaction.blockHeight + 1;
+  }
 
   case ROLE_COLUMN:
     return headerData(_index.column(), Qt::Horizontal, ROLE_COLUMN);

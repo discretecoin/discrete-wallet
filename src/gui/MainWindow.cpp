@@ -146,7 +146,11 @@ void MainWindow::connectToSignals() {
   });
   connect(&NodeAdapter::instance(), &NodeAdapter::peerCountUpdatedSignal, this, &MainWindow::peerCountUpdated, Qt::QueuedConnection);
   connect(&NodeAdapter::instance(), &NodeAdapter::finalityForkStateChangedSignal, this, &MainWindow::finalityForkStateChanged, Qt::QueuedConnection);
-  connect(m_ui->m_exitAction, &QAction::triggered, qApp, &QApplication::quit);
+  connect(m_ui->m_exitAction, &QAction::triggered, this, [this]() {
+    if (checkWalletIdle()) {
+      QApplication::quit();
+    }
+  });
   connect(m_ui->m_yubiKeyProtectionAction, &QAction::triggered,
           this, &MainWindow::enableYubiKeyProtection);
   connect(m_ui->m_addYubiKeyAction, &QAction::triggered,
@@ -335,15 +339,27 @@ void MainWindow::closeEvent(QCloseEvent* _event) {
     minimizeToTray(true);
     _event->ignore();
   } else {
-    QApplication::quit();
+    if (checkWalletIdle()) {
+      QApplication::quit();
+    } else {
+      _event->ignore();
+    }
     return;
   }
 #elif defined(Q_OS_LINUX) || defined(Q_OS_FREEBSD)
   if (!m_isAboutToQuit) {
-    QApplication::quit();
+    if (checkWalletIdle()) {
+      QApplication::quit();
+    } else {
+      _event->ignore();
+    }
     return;
   }
 #endif
+  if (!m_isAboutToQuit && !checkWalletIdle()) {
+    _event->ignore();
+    return;
+  }
   QMainWindow::closeEvent(_event);
 
 }
@@ -487,13 +503,16 @@ void MainWindow::createWallet() {
       filePath.append(".wallet");
     }
 
+    if (!filePath.isEmpty() && !checkWalletIdle()) {
+      return;
+    }
     if (QFile::exists(filePath)) {
         QFile::remove(filePath);
     }
 
     if (!filePath.isEmpty()) {
-      if (WalletAdapter::instance().isOpen()) {
-        closeWallet();
+      if (!closeWallet()) {
+        return;
       }
 
       WalletAdapter::instance().setWalletFile(filePath);
@@ -525,8 +544,8 @@ void MainWindow::openWallet() {
       return;
     }
 
-    if (WalletAdapter::instance().isOpen()) {
-      closeWallet();
+    if (!closeWallet()) {
+      return;
     }
 
     WalletAdapter::instance().setWalletFile(filePath);
@@ -539,8 +558,8 @@ void MainWindow::openRecent(){
   if (action) {
     QString filePath = action->data().toString();
     if (!filePath.isEmpty() && QFile::exists(filePath)) {
-      if (WalletAdapter::instance().isOpen()) {
-          closeWallet();
+       if (!closeWallet()) {
+         return;
       }
       WalletAdapter::instance().setWalletFile(filePath);
       WalletAdapter::instance().open("");
@@ -564,8 +583,8 @@ void MainWindow::importKey() {
 
     CryptoNote::AccountKeys keys = dlg.getAccountKeys();
 
-    if (WalletAdapter::instance().isOpen()) {
-      closeWallet();
+    if (!closeWallet()) {
+      return;
     }
     WalletAdapter::instance().setWalletFile(filePath);
 
@@ -594,8 +613,8 @@ void MainWindow::importTrackingKey() {
     CryptoNote::AccountKeys keys = dlg.getAccountKeys();
     CryptoNote::PqTrackingKeys trackingKeys = dlg.getTrackingKeys();
 
-    if (WalletAdapter::instance().isOpen()) {
-      closeWallet();
+    if (!closeWallet()) {
+      return;
     }
     Settings::instance().setTrackingMode(true);
     WalletAdapter::instance().setWalletFile(filePath);
@@ -632,8 +651,8 @@ void MainWindow::restoreFromMnemonicSeed() {
 
     CryptoNote::AccountKeys keys = dlg.getAccountKeys();
 
-    if (WalletAdapter::instance().isOpen()) {
-      closeWallet();
+    if (!closeWallet()) {
+      return;
     }
     WalletAdapter::instance().setWalletFile(filePath);
 
@@ -772,7 +791,7 @@ void MainWindow::backupWallet() {
       filePath.append(".wallet");
     }
 
-    if (!filePath.isEmpty() && !QFile::exists(filePath)) {
+    if (!filePath.isEmpty() && !QFile::exists(filePath) && checkWalletIdle()) {
       WalletAdapter::instance().backup(filePath);
     }
 }
@@ -1057,11 +1076,14 @@ void MainWindow::onUriOpenSignal() {
 }
 
 void MainWindow::encryptWallet() {
+  if (!checkWalletIdle()) {
+    return;
+  }
   if (Settings::instance().isEncrypted()) {
     bool error = false;
     do {
       ChangePasswordDialog dlg(this);
-      if (dlg.exec() == QDialog::Rejected) {
+      if (dlg.exec() == QDialog::Rejected || !checkWalletIdle()) {
         return;
       }
 
@@ -1071,7 +1093,7 @@ void MainWindow::encryptWallet() {
     } while (error);
   } else {
     NewPasswordDialog dlg(this);
-    if (dlg.exec() == QDialog::Accepted) {
+    if (dlg.exec() == QDialog::Accepted && checkWalletIdle()) {
       QString password = dlg.getPassword();
       if (password.isEmpty()) {
         return;
@@ -1303,11 +1325,23 @@ void MainWindow::addYubiKeyProtectionKey() {
 #endif
 }
 
-void MainWindow::closeWallet() {
+bool MainWindow::checkWalletIdle() {
+  if (WalletAdapter::instance().isWalletOperationInProgress()) {
+    setStatusBarText(tr("Wait for the current wallet operation to finish."));
+    return false;
+  }
+  return true;
+}
+
+bool MainWindow::closeWallet() {
+  if (!checkWalletIdle()) {
+    return false;
+  }
   if (WalletAdapter::instance().isOpen()) {
     m_ui->m_miningFrame->stopMiningForShutdown();
     WalletAdapter::instance().close();
   }
+  return true;
 }
 
 void MainWindow::updateRecentActionList(){
@@ -1424,6 +1458,9 @@ void MainWindow::askForWalletPassword(bool _error) {
 }
 
 void MainWindow::lockWalletWithPassword() {
+  if (!checkWalletIdle()) {
+    return;
+  }
   bool hide = Settings::instance().hideEverythingOnLocked();
 
   if (hide) {
@@ -1438,13 +1475,18 @@ void MainWindow::lockWalletWithPassword() {
   do {
     PasswordDialog dlg(wrong_pass, this);
     if (dlg.exec() == QDialog::Accepted) {
+      if (!checkWalletIdle()) {
+        break;
+      }
       QString password = dlg.getPassword();
       keep_asking = !WalletAdapter::instance().tryOpen(password);
       wrong_pass = keep_asking;
     }
     else {
-      closeWallet();
-      return;
+      if (closeWallet()) {
+        return;
+      }
+      break;
     }
   } while (keep_asking);
 
@@ -1458,11 +1500,17 @@ bool MainWindow::confirmWithPassword(QString* _verifiedPassword) {
   if (_verifiedPassword != nullptr) {
     _verifiedPassword->clear();
   }
+  if (!checkWalletIdle()) {
+    return false;
+  }
   if (!Settings::instance().isEncrypted() && WalletAdapter::instance().tryOpen(""))
     return true;
 
   PasswordDialog dlg(false, this);
   if (dlg.exec() == QDialog::Accepted) {
+    if (!checkWalletIdle()) {
+      return false;
+    }
     QString password = dlg.getPassword();
     if (!WalletAdapter::instance().tryOpen(password)) {
       QMessageBox::critical(nullptr, tr("Incorrect password"), tr("Wrong password."), QMessageBox::Ok);

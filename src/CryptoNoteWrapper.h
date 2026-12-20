@@ -8,6 +8,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <INode.h>
@@ -38,6 +39,16 @@ enum class NodeType {
   UNKNOWN, IN_PROCESS, RPC
 };
 
+struct NodePeerStatus {
+  uint64_t peerCount = 0;
+  uint64_t connectionsCount = 0;
+  uint64_t outgoingConnectionsCount = 0;
+  uint64_t incomingConnectionsCount = 0;
+  uint64_t whitePeerlistSize = 0;
+  uint64_t greyPeerlistSize = 0;
+  std::vector<CryptoNote::p2pConnection> connections;
+};
+
 class Node {
 public:
   virtual ~Node() = 0;
@@ -65,7 +76,8 @@ public:
   virtual uint8_t getCurrentBlockMajorVersion() = 0;
   virtual uint64_t getAlreadyGeneratedCoins() = 0;
   virtual CryptoNote::BlockHeaderInfo getLastLocalBlockHeaderInfo() = 0;
-  virtual std::vector<CryptoNote::p2pConnection> getConnections() = 0;
+  using PeerStatusCallback = std::function<void(std::optional<NodePeerStatus>)>;
+  virtual void requestPeerStatus(bool includeDetails, PeerStatusCallback callback) = 0;
 
   // Built-in (in-process) mining. Only the in-process node can mine: it shares
   // the GUI's address space, so it can hold the wallet's derived ML-DSA spend
