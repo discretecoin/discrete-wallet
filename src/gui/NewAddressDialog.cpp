@@ -4,6 +4,7 @@
 // Distributed under the MIT/X11 software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include <QPointer>
 #include <QRegularExpressionValidator>
 #include <QRegularExpression>
 #include "NewAddressDialog.h"
@@ -87,9 +88,10 @@ void NewAddressDialog::resolveAccountNumber(const QString& _input) {
   auto viewPubHex = std::make_shared<std::string>();
   auto spendPubHex = std::make_shared<std::string>();
 
+  const QPointer<NewAddressDialog> self(this);
   NodeAdapter::instance().resolvePqAccount(acct.blockHeight, acct.txIndex, *found, *viewPubHex, *spendPubHex,
-    [this, _input, found, viewPubHex, spendPubHex, wantFingerprint](std::error_code ec) {
-      if (ec || !*found) {
+    [this, self, _input, found, viewPubHex, spendPubHex, wantFingerprint](std::error_code ec) {
+      if (!self || ec || !*found) {
         return;
       }
 

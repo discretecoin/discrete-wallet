@@ -36,18 +36,8 @@ inline QString getStateString(CryptoNote::p2pConnection::state s) {
   }
 }
 
-ConnectionsModel& ConnectionsModel::instance() {
-  static ConnectionsModel inst;
-  return inst;
-}
-
-ConnectionsModel::ConnectionsModel() : QAbstractItemModel() {
-  connect(&NodeAdapter::instance(), &NodeAdapter::nodeInitCompletedSignal, this, &ConnectionsModel::refreshConnections, Qt::QueuedConnection);
-  connect(&NodeAdapter::instance(), &NodeAdapter::peerCountUpdatedSignal, this, &ConnectionsModel::refreshConnections, Qt::QueuedConnection);
-  connect(&NodeAdapter::instance(), &NodeAdapter::lastKnownBlockHeightUpdatedSignal, this, &ConnectionsModel::refreshConnections, Qt::QueuedConnection);
-}
-
-ConnectionsModel::~ConnectionsModel() {
+ConnectionsModel::ConnectionsModel(QObject* _parent) : QAbstractItemModel(_parent) {
+  connect(&NodeAdapter::instance(), &NodeAdapter::peerStatusUpdatedSignal, this, &ConnectionsModel::refreshConnections);
 }
 
 QModelIndex ConnectionsModel::index(int _row, int _column, const QModelIndex& _parent) const {

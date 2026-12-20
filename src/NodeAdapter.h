@@ -5,13 +5,17 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
+#include <QElapsedTimer>
 #include <QObject>
 #include <QThread>
+#include <QTimer>
 
 #include <INode.h>
 #include <IWalletLegacy.h>
 #include "CryptoNoteWrapper.h"
+#include "NodeReadWorker.h"
 #include "Rpc/RpcServerConfig.h"
 #include "System/Dispatcher.h"
 
@@ -45,7 +49,6 @@ public:
   quint64 getLastLocalBlockHeight() const;
   QDateTime getLastLocalBlockTimestamp() const;
   quint64 getDifficulty();
-  quint64 getNextReward();
   quint64 getTxCount();
   quint64 getTxPoolSize();
   quint64 getAltBlocksCount();
@@ -56,9 +59,12 @@ public:
   quint64 getWhitePeerlistSize();
   quint64 getGreyPeerlistSize();
   quint64 getMinimalFee() const;
+  quint64 getCurrentMinimalFee() const;
   uint8_t getCurrentBlockMajorVersion();
   quint64 getAlreadyGeneratedCoins();
-  std::vector<CryptoNote::p2pConnection> getConnections();
+  const std::vector<CryptoNote::p2pConnection>& getConnections() const;
+  void setInfoVisible(bool _visible);
+  qint64 infoStatusAge() const;
   CryptoNote::BlockHeaderInfo getLastLocalBlockHeaderInfo();
   bool startMining(const CryptoPQ::KemPublicKey& viewPub, const CryptoPQ::DsaPublicKey& spendPub, const CryptoPQ::DsaSecretKey& spendSk, size_t threadCount);
   bool stopMining();
@@ -90,18 +96,51 @@ private:
   Node* m_node;
   QThread m_nodeInitializerThread;
   InProcessNodeInitializer* m_nodeInitializer;
-  bool m_finalityForkActive;
+  struct Status {
+    CryptoNote::BlockHeaderInfo header{};
+    quint64 knownHeight = 0;
+    quint64 difficulty = 0;
+    quint64 minimumFee = 0;
+    quint64 txCount = 0;
+    quint64 txPoolSize = 0;
+    quint64 altBlocksCount = 0;
+    quint64 alreadyGeneratedCoins = 0;
+    bool finalityForkActive = false;
+    bool initialized = false;
+  };
+
+  NodeReadWorker m_statusReader;
+  QTimer m_statusTimer;
+  Status m_status;
+  NodePeerStatus m_peerStatus;
+  QElapsedTimer m_infoStatusAge;
+  std::atomic<quint64> m_connectionCount{0};
+  quint64 m_statusGeneration = 0;
+  bool m_statusRunning = false;
+  bool m_stopping = false;
+  bool m_statusInFlight = false;
+  bool m_statusPending = false;
+  bool m_peersInFlight = false;
+  bool m_peersPending = false;
+  bool m_infoVisible = false;
 
   NodeAdapter();
   ~NodeAdapter();
 
-  void pollFinalityForkState();
+  void startStatusUpdates();
+  void stopStatusUpdates();
+  void requestStatusRefresh();
+  void requestPeerRefresh();
+  void applyStatus(std::optional<Status> _status, quint64 _generation, bool _includesInfo);
+  void applyPeerStatus(std::optional<NodePeerStatus> _status, quint64 _generation);
   bool initInProcessNode();
   CryptoNote::CoreConfig makeCoreConfig() const;
   CryptoNote::NetNodeConfig makeNetNodeConfig() const;
   CryptoNote::RpcServerConfig makeRpcServerConfig() const;
 
 Q_SIGNALS:
+  void nodeStatusUpdatedSignal();
+  void peerStatusUpdatedSignal();
   void localBlockchainUpdatedSignal(quint64 _height);
   void lastKnownBlockHeightUpdatedSignal(quint64 _height);
   void nodeInitCompletedSignal();

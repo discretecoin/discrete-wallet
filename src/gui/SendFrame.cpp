@@ -15,6 +15,7 @@
 #include <QUrl>
 
 #include <limits>
+#include <utility>
 
 #include "CryptoNoteCore/CryptoNoteFormatUtils.h"
 #include "AddressBookModel.h"
@@ -37,15 +38,21 @@
 
 namespace WalletGui {
 
+struct SendFrame::PendingSend {
+  std::vector<CryptoNote::WalletLegacyTransfer> transfers;
+  std::vector<std::pair<QString, QString>> addressBookEntries;
+  quint64 amount = 0;
+  quint64 fee = 0;
+  bool manualFee = false;
+  bool prepareOnly = false;
+};
+
 SendFrame::SendFrame(QWidget* _parent) : QFrame(_parent), m_ui(new Ui::SendFrame), m_glassFrame(new SendGlassFrame(nullptr))
 {
   m_ui->setupUi(this);
   m_glassFrame->setObjectName("m_sendGlassFrame");
   clearAllClicked();
-  amountValueChanged();
 
-  connect(&WalletAdapter::instance(), &WalletAdapter::walletSendTransactionCompletedSignal, this, &SendFrame::sendTransactionCompleted,
-    Qt::QueuedConnection);
   connect(&WalletAdapter::instance(), &WalletAdapter::walletActualBalanceUpdatedSignal, this, &SendFrame::walletActualBalanceUpdated,
     Qt::QueuedConnection);
   connect(&WalletAdapter::instance(), &WalletAdapter::walletCloseCompletedSignal, this, &SendFrame::reset);
@@ -56,14 +63,14 @@ SendFrame::SendFrame(QWidget* _parent) : QFrame(_parent), m_ui(new Ui::SendFrame
 
   m_ui->m_feeCurrencyLabel->setText(CurrencyAdapter::instance().getCurrencyTicker().toUpper());
   m_ui->m_remote_label->hide();
-  //m_ui->m_sendButton->setEnabled(false);
-  m_ui->m_feeSpin->setMinimum(getMinimalFee());
+  connect(&NodeAdapter::instance(), &NodeAdapter::nodeStatusUpdatedSignal,
+          this, &SendFrame::refreshMinimumFee);
+  refreshMinimumFee();
 
   QString connection = Settings::instance().getConnection();
   if(connection.compare("remote") == 0) {
     m_ui->m_remote_label->setText(tr("Remote mode"));
     m_ui->m_remote_label->show();
-    amountValueChanged();
   }
   m_ui->m_advancedWidget->hide();
 }
@@ -74,7 +81,7 @@ SendFrame::~SendFrame() {
 }
 
 void SendFrame::walletSynchronized(int _error, const QString& _error_text) {
-  m_ui->m_sendButton->setEnabled(true);
+  m_ui->m_sendButton->setEnabled(!m_pendingSend);
   m_glassFrame->remove();
 }
 
@@ -86,6 +93,10 @@ void SendFrame::walletSynchronizationInProgress(quint64 _current, quint64 _total
 }
 
 void SendFrame::setAddress(const QString& _address) {
+  if (m_pendingSend) {
+    showWalletBusy();
+    return;
+  }
   Q_FOREACH (TransferFrame* transfer, m_transfers) {
     if (transfer->getAddress().isEmpty()) {
       transfer->setAddress(_address);
@@ -113,15 +124,13 @@ void SendFrame::addRecipientClicked() {
       m_transfers[0]->disableRemoveButton(true);
     }
   });
-
-  connect(newTransfer, &TransferFrame::amountValueChangedSignal, this, &SendFrame::amountValueChanged, Qt::QueuedConnection);
-
-  amountValueChanged();
 }
 
-double SendFrame::getMinimalFee() {
-  double fee = CurrencyAdapter::instance().formatAmount(NodeAdapter::instance().getMinimalFee()).toDouble();
-  return fee;
+void SendFrame::refreshMinimumFee() {
+  const quint64 minimum = NodeAdapter::instance().getMinimalFee();
+  if (minimum != 0) {
+    m_ui->m_feeSpin->setMinimum(CurrencyAdapter::instance().formatAmount(minimum).toDouble());
+  }
 }
 
 void SendFrame::clearAllClicked() {
@@ -130,24 +139,19 @@ void SendFrame::clearAllClicked() {
   }
   m_transfers.clear();
   addRecipientClicked();
-  amountValueChanged();
 }
 
 void SendFrame::reset() {
-  amountValueChanged();
-}
-
-void SendFrame::amountValueChanged() {
-  m_totalAmount = 0;
-  Q_FOREACH (TransferFrame * transfer, m_transfers) {
-    quint64 amount = CurrencyAdapter::instance().parseAmount(transfer->getAmountString());
-    m_totalAmount += amount;
-  }
+  setPendingSend(nullptr);
 }
 
 void SendFrame::openUriClicked() {
+  if (m_pendingSend) {
+    showWalletBusy();
+    return;
+  }
   OpenUriDialog dlg(&MainWindow::instance());
-  if (dlg.exec() == QDialog::Accepted) {
+  if (dlg.exec() == QDialog::Accepted && !m_pendingSend) {
     QString uri = dlg.getURI();
     if (uri.isEmpty()) {
       return;
@@ -158,6 +162,10 @@ void SendFrame::openUriClicked() {
 }
 
 void SendFrame::parsePaymentRequest(QString _request) {
+  if (m_pendingSend) {
+    showWalletBusy();
+    return;
+  }
   MainWindow::instance().showNormal();
   _request = _request.trimmed();
   if (_request.startsWith("discrete://", Qt::CaseInsensitive)) {
@@ -236,154 +244,209 @@ void SendFrame::parsePaymentRequest(QString _request) {
 }
 
 void SendFrame::sendClicked() {
-  amountValueChanged();
-
-  const quint64 actualBalance = WalletAdapter::instance().getActualBalance();
-  const quint64 minimumFee = NodeAdapter::instance().getMinimalFee();
-  if (actualBalance <= minimumFee) {
-    QCoreApplication::postEvent(
-      &MainWindow::instance(),
-      new ShowMessageEvent(tr("Insufficient available balance. Funds shown as Locked cannot be spent until they are confirmed and mature."), QtCriticalMsg));
+  if (m_pendingSend) {
     return;
   }
 
-  std::vector<CryptoNote::WalletLegacyTransfer> walletTransfers;
-  Q_FOREACH(TransferFrame * transfer, m_transfers) {
-    QString address = transfer->getAddress();
+  auto request = std::make_shared<PendingSend>();
+  request->fee = getFee();
+  request->manualFee = m_ui->m_manualFeeCheckBox->isChecked();
+  request->prepareOnly = m_ui->dontRelayCheckBox->isChecked();
+
+  for (const TransferFrame* transfer : m_transfers) {
+    const QString address = transfer->getAddress();
     if (!CurrencyAdapter::instance().validateAddress(address)) {
-      QCoreApplication::postEvent(
-        &MainWindow::instance(),
-        new ShowMessageEvent(tr("Invalid recipient address or account number"), QtCriticalMsg));
+      showSendError(tr("Invalid recipient address or account number"));
       return;
     }
 
-    // An account number names a registration, not a recipient: the wallet has to
-    // ask a node for the keys behind it and then pays whoever it is told. The
-    // wallet itself refuses that against an untrusted node, so catch it here and
-    // say why, rather than letting the send fail with a generic error after the
-    // user has filled the whole form in.
+    // Account numbers may only be resolved by a trusted node. The wallet
+    // independently checks trust again when it resolves the recipient.
     if (CurrencyAdapter::instance().isAccountNumber(address) &&
         !NodeAdapter::instance().isTrustedResolver()) {
-      QCoreApplication::postEvent(
-        &MainWindow::instance(),
-        new ShowMessageEvent(
-          tr("The connected node is not marked as trusted, so account numbers cannot "
-             "be resolved. Mark it trusted in Connection settings if you trust its "
-             "operator, or paste the recipient's full address instead."), QtCriticalMsg));
+      showSendError(tr("The connected node is not marked as trusted, so account numbers cannot "
+                       "be resolved. Mark it trusted in Connection settings if you trust its "
+                       "operator, or paste the recipient's full address instead."));
       return;
     }
 
+    const quint64 amount = CurrencyAdapter::instance().parseAmount(transfer->getAmountString());
+    if (amount == 0) {
+      showSendError(tr("Invalid amount"));
+      return;
+    }
+    if (amount > std::numeric_limits<quint64>::max() - request->amount) {
+      QMessageBox::critical(this, tr("Invalid amount"), tr("The total amount is too large."),
+                            QMessageBox::Ok);
+      return;
+    }
+    request->amount += amount;
     CryptoNote::WalletLegacyTransfer walletTransfer;
     walletTransfer.address = address.toStdString();
-    uint64_t amount = CurrencyAdapter::instance().parseAmount(transfer->getAmountString());
-    if (amount == 0) {
-      QCoreApplication::postEvent(
-        &MainWindow::instance(),
-        new ShowMessageEvent(tr("Invalid amount"), QtCriticalMsg));
-      return;
-    }
-
     walletTransfer.amount = amount;
-    walletTransfers.push_back(walletTransfer);
-    QString label = transfer->getLabel();
+    request->transfers.push_back(std::move(walletTransfer));
+
+    const QString label = transfer->getLabel();
     if (!label.isEmpty()) {
-      AddressBookModel::instance().addAddress(label, address);
+      request->addressBookEntries.emplace_back(label, address);
     }
   }
 
-  // Fee. Discrete has no fee market: the consensus floor is size-based
-  // (~1 atomic unit per 4 KB), and PQ transactions are large, so the correct
-  // fee can only be known once the wallet has selected inputs and built the tx.
-  // Passing 0 tells the wallet to compute that exact floor itself (see
-  // PqSender: explicitFee==0 -> auto). A non-zero fee is used verbatim and is
-  // rejected by the network if it falls below the floor, so only send one when
-  // the user explicitly overrides.
-  quint64 fee = getFee();
+  setPendingSend(request);
+  if (!WalletAdapter::instance().requestSendPreflight(
+          request->fee, request->manualFee, request->amount, this,
+          [this, request](SendPreflightResult result) { finishPreflight(request, result); })) {
+    setPendingSend(nullptr);
+    showWalletBusy();
+  }
+}
 
-  if (m_ui->m_manualFeeCheckBox->isChecked() && fee < NodeAdapter::instance().getMinimalFee()) {
-    QCoreApplication::postEvent(&MainWindow::instance(), new ShowMessageEvent(tr("Incorrect fee value"), QtCriticalMsg));
+void SendFrame::setPendingSend(std::shared_ptr<const PendingSend> _request) {
+  m_pendingSend = std::move(_request);
+  const bool editable = !m_pendingSend;
+  m_ui->m_sendButton->setEnabled(editable);
+  m_ui->m_transfersScrollarea->setEnabled(editable);
+  m_ui->m_advancedWidget->setEnabled(editable);
+  m_ui->m_clearAllButton->setEnabled(editable);
+  m_ui->m_addRecipientButton->setEnabled(editable);
+}
+
+void SendFrame::finishPreflight(const std::shared_ptr<const PendingSend>& _request,
+                                SendPreflightResult _result) {
+  if (m_pendingSend != _request) {
     return;
   }
 
-  quint64 total_transaction_amount = 0;
-  for (const auto& transfer : walletTransfers) {
-    const quint64 amount = static_cast<quint64>(transfer.amount);
-    if (amount > std::numeric_limits<quint64>::max() - total_transaction_amount) {
-      QMessageBox::critical(this, tr("Invalid amount"), tr("The total amount is too large."), QMessageBox::Ok);
-      return;
-    }
-    total_transaction_amount += amount;
+  if (_result == SendPreflightResult::InsufficientAvailableBalance) {
+    showSendError(tr("Insufficient available balance. Funds shown as Locked cannot be spent until they are confirmed and mature."));
+    setPendingSend(nullptr);
+    return;
   }
-  // Auto-fee is encoded as zero for the backend, but the preflight must still
-  // reserve at least the network floor. Check before subtracting to avoid an
-  // unsigned underflow when a manual fee itself exceeds the available balance.
-  const quint64 requiredFee = m_ui->m_manualFeeCheckBox->isChecked() ? fee : minimumFee;
-  if (requiredFee > actualBalance || total_transaction_amount > actualBalance - requiredFee) {
+
+  for (const auto& entry : _request->addressBookEntries) {
+    AddressBookModel::instance().addAddress(entry.first, entry.second);
+  }
+
+  if (_result == SendPreflightResult::IncorrectFee) {
+    showSendError(tr("Incorrect fee value"));
+    setPendingSend(nullptr);
+    return;
+  }
+  if (_result == SendPreflightResult::InsufficientAmountAndFee) {
     QMessageBox::critical(this, tr("Insufficient available balance"),
       tr("Available balance is insufficient to cover the amount and fee. Funds shown as Locked cannot be spent until they are confirmed and mature."), QMessageBox::Ok);
+    if (m_pendingSend == _request) {
+      setPendingSend(nullptr);
+    }
     return;
   }
 
-  if (Settings::instance().isEncrypted()) {
-    PasswordDialog pass_dlg(false, this);
-    if (pass_dlg.exec() == QDialog::Accepted) {
-      QString password = pass_dlg.getPassword();
-      if (!WalletAdapter::instance().tryOpen(password)) {
-        QMessageBox::critical(nullptr, tr("Incorrect password"), tr("Wrong password."), QMessageBox::Ok);
-        return;
+  QString password;
+  const bool encrypted = Settings::instance().isEncrypted();
+  if (encrypted) {
+    PasswordDialog passwordDialog(false, this);
+    if (passwordDialog.exec() != QDialog::Accepted || m_pendingSend != _request) {
+      if (m_pendingSend == _request) {
+        setPendingSend(nullptr);
       }
-    }
-    else {
       return;
     }
-  } else if (!WalletAdapter::instance().tryOpen("")) {
+    password = passwordDialog.getPassword();
+  }
+  if (!WalletAdapter::instance().requestSendPasswordCheck(
+          std::move(password), this, [this, _request, encrypted](bool valid) {
+            if (m_pendingSend != _request) {
+              return;
+            }
+            if (valid) {
+              confirmSend(_request);
+              return;
+            }
+            if (encrypted) {
+              QMessageBox::critical(this, tr("Incorrect password"), tr("Wrong password."),
+                                    QMessageBox::Ok);
+            }
+            if (m_pendingSend == _request) {
+              setPendingSend(nullptr);
+            }
+          })) {
+    showWalletBusy();
+    setPendingSend(nullptr);
+  }
+}
+
+void SendFrame::confirmSend(const std::shared_ptr<const PendingSend>& _request) {
+  ConfirmSendDialog dialog(&MainWindow::instance());
+  dialog.showPasymentDetails(_request->amount);
+  if (dialog.exec() != QDialog::Accepted || m_pendingSend != _request ||
+      !WalletAdapter::instance().isOpen()) {
+    if (m_pendingSend == _request) {
+      setPendingSend(nullptr);
+    }
     return;
   }
 
-  ConfirmSendDialog dlg(&MainWindow::instance());
-  dlg.showPasymentDetails(m_totalAmount);
-  if (dlg.exec() == QDialog::Accepted) {
-    if (WalletAdapter::instance().isOpen()) {
-      CryptoPQ::SeedMaster protectedSeed{};
-      Tools::SecretLock scrubProtectedSeed(protectedSeed.data(), protectedSeed.size());
-      const bool protectedSpending = WalletAdapter::instance().isYubiKeyProtected();
-      if (protectedSpending) {
-        QString unlockError;
-        if (!WalletAdapter::instance().unlockYubiKeySeed(
-                MainWindow::instance().winId(), protectedSeed, unlockError)) {
-          QCoreApplication::postEvent(
-              &MainWindow::instance(), new ShowMessageEvent(unlockError, QtCriticalMsg));
-          return;
-        }
+  CryptoPQ::SeedMaster protectedSeed{};
+  Tools::SecretLock scrubProtectedSeed(protectedSeed.data(), protectedSeed.size());
+  const bool protectedSpending = WalletAdapter::instance().isYubiKeyProtected();
+  if (protectedSpending) {
+    QString unlockError;
+    if (!WalletAdapter::instance().unlockYubiKeySeed(
+            MainWindow::instance().winId(), protectedSeed, unlockError)) {
+      if (m_pendingSend == _request) {
+        showSendError(unlockError);
+        setPendingSend(nullptr);
       }
-      if (m_ui->dontRelayCheckBox->isChecked()) {
-        QString errorText;
-        const QString rawTransaction = protectedSpending
-            ? WalletAdapter::instance().prepareRawTransactionWithSeed(
-                  protectedSeed, walletTransfers, fee, &errorText)
-            : WalletAdapter::instance().prepareRawTransaction(
-                  walletTransfers, fee, &errorText);
-        if (rawTransaction.isEmpty()) {
-          if (errorText.isEmpty()) {
-            errorText = tr("Failed to prepare transaction.");
-          }
-          QCoreApplication::postEvent(
-              &MainWindow::instance(), new ShowMessageEvent(errorText, QtCriticalMsg));
-          return;
-        }
-
-        ExportRawTransactionDialog rawDialog(&MainWindow::instance());
-        rawDialog.setTransaction(rawTransaction);
-        rawDialog.exec();
-      } else {
-        if (protectedSpending) {
-          WalletAdapter::instance().sendTransactionWithSeed(protectedSeed, walletTransfers, fee);
-        } else {
-          WalletAdapter::instance().sendTransaction(walletTransfers, fee);
-        }
-      }
+      return;
     }
   }
+  if (m_pendingSend != _request) {
+    return;
+  }
+  if (!WalletAdapter::instance().isOpen()) {
+    setPendingSend(nullptr);
+    return;
+  }
+
+  if (!WalletAdapter::instance().requestSend(
+          _request->transfers, _request->fee, _request->prepareOnly,
+          protectedSpending ? &protectedSeed : nullptr, this,
+          [this, _request](QString raw, QString error) { finishSend(_request, raw, error); })) {
+    showWalletBusy();
+    setPendingSend(nullptr);
+  }
+}
+
+void SendFrame::finishSend(const std::shared_ptr<const PendingSend>& _request,
+                           const QString& _rawTransaction, const QString& _error) {
+  if (m_pendingSend != _request) {
+    return;
+  }
+
+  if (!_error.isEmpty()) {
+    showSendError(_error);
+  } else if (_request->prepareOnly) {
+    if (_rawTransaction.isEmpty()) {
+      showSendError(tr("Failed to prepare transaction."));
+    } else {
+      ExportRawTransactionDialog dialog(&MainWindow::instance());
+      dialog.setTransaction(_rawTransaction);
+      dialog.exec();
+    }
+  } else {
+    clearAllClicked();
+  }
+  if (m_pendingSend == _request) {
+    setPendingSend(nullptr);
+  }
+}
+
+void SendFrame::showSendError(const QString& _error) {
+  QCoreApplication::postEvent(&MainWindow::instance(), new ShowMessageEvent(_error, QtCriticalMsg));
+}
+
+void SendFrame::showWalletBusy() {
+  showSendError(tr("The wallet is busy. Wait for the current operation to finish."));
 }
 
 void SendFrame::dontRelayToggled(bool _dontRelay) {
@@ -401,21 +464,8 @@ quint64 SendFrame::getFee() {
      return CurrencyAdapter::instance().parseAmount(m_ui->m_feeSpin->cleanText());
   }
 
-  // 0 => let the wallet compute the exact size-based PQ fee floor (see
-  // sendClicked). Discrete has no fee market, so the priority slider does not
-  // affect the fee.
+  // Zero lets the wallet compute the exact size-based PQ fee floor.
   return 0;
-}
-
-void SendFrame::sendTransactionCompleted(CryptoNote::TransactionId _id, bool _error, const QString& _errorText) {
-  Q_UNUSED(_id);
-  if (_error) {
-    QCoreApplication::postEvent(
-      &MainWindow::instance(),
-      new ShowMessageEvent(_errorText, QtCriticalMsg));
-  } else {
-    clearAllClicked();
-  }
 }
 
 void SendFrame::walletActualBalanceUpdated(quint64 _balance) {

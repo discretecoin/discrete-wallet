@@ -11,6 +11,7 @@
 #include <QFileInfo>
 #include <QInputDialog>
 #include <QMessageBox>
+#include <QPointer>
 #include <QGridLayout>
 #include <QTextEdit>
 #include <QDateTime>
@@ -22,6 +23,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <future>
 #include <sstream>
 #include <system_error>
@@ -55,6 +57,7 @@
 #include "WalletLegacy/WalletLegacy.h"
 #include "WalletLegacy/WalletLegacySerializer.h"
 #include "WalletLegacy/WalletHelper.h"
+#include "Common/ScopeExit.h"
 #include "Common/SecureMemory.h"
 #include "gui/WalletResetConfirmation.h"
 #include "security/WindowsWebAuthnPrf.h"
@@ -72,6 +75,13 @@ const quint32 MSECS_IN_MINUTE = 60 * 1000;
 const quint32 LAST_BLOCK_INFO_UPDATING_INTERVAL = 1 * MSECS_IN_MINUTE;
 const quint32 LAST_BLOCK_INFO_WARNING_INTERVAL = 1 * MSECS_IN_HOUR;
 constexpr std::chrono::seconds ACCOUNT_REGISTRATION_RELAY_TIMEOUT(60);
+
+namespace {
+struct AuthorizedSpendSeed {
+  CryptoPQ::SeedMaster value{};
+  Tools::SecretLock scrub{value.data(), value.size()};
+};
+}
 
 uint32_t freeRegPowWorkerCount() {
   return std::max(1u, std::thread::hardware_concurrency());
@@ -112,6 +122,11 @@ WalletAdapter::WalletAdapter() : QObject(), m_wallet(nullptr), m_mutex(), m_isBa
     notifyAboutLastTransaction();
   }, Qt::QueuedConnection);
 
+  connect(this, &WalletAdapter::walletSaveCompletedSignal, this, [this]() {
+    if (std::exchange(m_consolidationCheckDeferred, false)) {
+      schedulePqConsolidationCheck();
+    }
+  }, Qt::QueuedConnection);
   m_newTransactionsNotificationTimer.setInterval(500);
 
   // init wallet rpc config
@@ -134,6 +149,8 @@ WalletAdapter::WalletAdapter() : QObject(), m_wallet(nullptr), m_mutex(), m_isBa
 }
 
 WalletAdapter::~WalletAdapter() {
+  m_walletClosing = true;
+  m_walletOperation.waitForFinished();
   waitForRebuildWorker();
 }
 
@@ -278,7 +295,7 @@ bool WalletAdapter::isResetInProgress() const {
 
 bool WalletAdapter::canRebuildWallet() const {
   return walletRebuildAllowed(
-      m_wallet != nullptr, m_isRebuildInProgress.load(),
+      m_wallet != nullptr && !isWalletOperationInProgress(), m_isRebuildInProgress.load(),
       m_discardUncommittedRebuild.load());
 }
 
@@ -476,6 +493,10 @@ bool WalletAdapter::enableYubiKeyProtection(WId _parentWindow,
   _removedBypassFiles.clear();
   _warningText.clear();
   _errorText.clear();
+  if (isWalletOperationInProgress()) {
+    _errorText = tr("Wait for the current wallet operation to finish.");
+    return false;
+  }
   if (m_wallet == nullptr || m_wallet->isTrackingWallet()) {
     _errorText = tr("Only an open full wallet can enable YubiKey protected spending.");
     return false;
@@ -520,6 +541,10 @@ bool WalletAdapter::enableYubiKeyProtection(WId _parentWindow,
     return false;
   }
   Tools::SecretLock scrubPrf(enrollment.prfSecret.data(), enrollment.prfSecret.size());
+  if (isWalletOperationInProgress()) {
+    _errorText = tr("Wait for the current wallet operation to finish.");
+    return false;
+  }
 
   YubiKeySeedEnvelope primaryEnvelope;
   if (!YubiKeySeedStore::seal(seedMaster, label,
@@ -621,6 +646,10 @@ bool WalletAdapter::addYubiKeyProtectionKey(WId _parentWindow,
                                              const QString& _label,
                                              QString& _errorText) {
   _errorText.clear();
+  if (isWalletOperationInProgress()) {
+    _errorText = tr("Wait for the current wallet operation to finish.");
+    return false;
+  }
   if (!isYubiKeyProtected()) {
     _errorText = tr("This wallet is not in YubiKey protected-spending mode.");
     return false;
@@ -697,6 +726,10 @@ bool WalletAdapter::addYubiKeyProtectionKey(WId _parentWindow,
   }
   Tools::SecretLock scrubPrf(
       enrollment.prfSecret.data(), enrollment.prfSecret.size());
+  if (isWalletOperationInProgress()) {
+    _errorText = tr("Wait for the current wallet operation to finish.");
+    return false;
+  }
 
   for (const YubiKeySeedEnvelope& envelope : metadata.keys) {
     if (envelope.credentialId == enrollment.credentialId) {
@@ -853,7 +886,12 @@ bool WalletAdapter::unlockYubiKeySeed(WId _parentWindow,
 }
 
 void WalletAdapter::close() {
+  if (m_walletClosing) {
+    return;
+  }
   Q_CHECK_PTR(m_wallet);
+  m_walletClosing = true;
+  m_walletOperation.waitForFinished();
   // If a rebuilt wallet could not replace the canonical file, publishing it
   // later through the ordinary close path would turn a reported failure into
   // a delayed destructive success. Keep the prior canonical wallet instead.
@@ -867,6 +905,7 @@ void WalletAdapter::close() {
   m_consolidationInProgress = false;
   m_consolidationPromptOutstanding = false;
   m_consolidationRetryBlocked = false;
+  m_consolidationCheckDeferred = false;
   m_newTransactionsNotificationTimer.stop();
   m_lastWalletTransactionId = std::numeric_limits<quint64>::max();
   Q_EMIT walletCloseCompletedSignal();
@@ -878,6 +917,7 @@ void WalletAdapter::close() {
   m_wallet = nullptr;
   m_discardUncommittedRebuild = false;
   unlock();
+  m_walletClosing = false;
 }
 
 bool WalletAdapter::save(bool _details, bool _cache) {
@@ -1024,6 +1064,13 @@ void WalletAdapter::rebuildWallet(bool _destructive,
   Q_CHECK_PTR(m_wallet);
 
   waitForRebuildWorker();
+
+  if (isWalletOperationInProgress()) {
+    Q_EMIT walletRebuildCompletedSignal(
+        std::make_error_code(std::errc::operation_in_progress).value(),
+        tr("Wait for the current wallet operation to finish before rebuilding."));
+    return;
+  }
 
   if (m_discardUncommittedRebuild.load()) {
     Q_EMIT walletRebuildCompletedSignal(
@@ -1292,25 +1339,158 @@ std::vector<CryptoNote::TransactionSpentOutputInformation> WalletAdapter::getSpe
   return {};
 }
 
-void WalletAdapter::sendTransaction(const std::vector<CryptoNote::WalletLegacyTransfer>& _transfers, quint64 _fee) {
-  sendTransactionImpl(nullptr, _transfers, _fee);
+bool WalletAdapter::isWalletOperationInProgress() const {
+  return m_walletClosing || m_walletOperation.isBusy() || m_consolidationInProgress.load();
 }
 
-void WalletAdapter::sendTransactionWithSeed(
-    const CryptoPQ::SeedMaster& _seedMaster,
-    const std::vector<CryptoNote::WalletLegacyTransfer>& _transfers,
-    quint64 _fee) {
-  sendTransactionImpl(&_seedMaster, _transfers, _fee);
+bool WalletAdapter::startWalletOperation(WalletOperationRunner::Task work,
+                                         WalletOperationRunner::Task complete) {
+  if (m_wallet == nullptr || m_walletClosing || m_isRebuildInProgress.load() ||
+      m_walletOperation.isBusy() || !m_mutex.tryLock()) {
+    return false;
+  }
+  m_mutex.unlock();
+
+  return m_walletOperation.tryStart(std::move(work),
+      [this, complete = std::move(complete)]() {
+        const bool savePending = std::exchange(m_saveAfterWalletOperation, false);
+        if (m_walletClosing) {
+          return;
+        }
+        if (savePending) {
+          save(true, true);
+        }
+        if (complete) {
+          complete();
+        }
+        if (std::exchange(m_consolidationCheckDeferred, false)) {
+          schedulePqConsolidationCheck();
+        }
+      });
 }
 
-void WalletAdapter::sendTransactionImpl(
+bool WalletAdapter::requestSendPreflight(
+    quint64 fee, bool manualFee, quint64 amount, QObject* receiver,
+    std::function<void(SendPreflightResult)> completion) {
+  auto result = std::make_shared<SendPreflightResult>(
+      SendPreflightResult::InsufficientAvailableBalance);
+  return startWalletOperation(
+      [this, fee, manualFee, amount, result]() {
+        try {
+          const quint64 minimumFee = NodeAdapter::instance().getCurrentMinimalFee();
+          const quint64 available = m_wallet->actualBalance();
+          if (available <= minimumFee) {
+            return;
+          }
+          if (manualFee && fee < minimumFee) {
+            *result = SendPreflightResult::IncorrectFee;
+            return;
+          }
+          const quint64 requiredFee = manualFee ? fee : minimumFee;
+          *result = requiredFee <= available && amount <= available - requiredFee
+              ? SendPreflightResult::Ready
+              : SendPreflightResult::InsufficientAmountAndFee;
+        } catch (const std::exception& error) {
+          m_logger(Logging::WARNING) << "Could not check send prerequisites: " << error.what();
+        }
+      },
+      [guard = QPointer<QObject>(receiver), completion = std::move(completion), result]() {
+        if (guard) {
+          completion(*result);
+        }
+      });
+}
+
+bool WalletAdapter::requestSendPasswordCheck(
+    QString password, QObject* receiver, std::function<void(bool)> completion) {
+  const QString file = Settings::instance().getWalletFile();
+  auto accepted = std::make_shared<bool>(false);
+  return startWalletOperation(
+      [this, file, password = std::move(password), accepted]() {
+        if (!file.endsWith(".wallet")) {
+          return;
+        }
+        try {
+#ifdef Q_OS_WIN
+          std::ifstream stream(file.toStdWString(), std::ios::binary);
+#else
+          std::ifstream stream(file.toStdString(), std::ios::binary);
+#endif
+          if (!stream) {
+            return;
+          }
+          std::string passwordBytes = password.toStdString();
+          Tools::ScopeExit scrub([&passwordBytes]() {
+            if (!passwordBytes.empty()) {
+              sodium_memzero(passwordBytes.data(), passwordBytes.size());
+            }
+          });
+          CryptoNote::AccountBase account;
+          CryptoNote::WalletLegacySerializer serializer(account);
+          *accepted = serializer.deserialize(stream, passwordBytes);
+        } catch (const std::exception& error) {
+          m_logger(Logging::WARNING) << "Could not check wallet password: " << error.what();
+        }
+      },
+      [guard = QPointer<QObject>(receiver), completion = std::move(completion), accepted]() {
+        if (guard) {
+          completion(*accepted);
+        }
+      });
+}
+
+bool WalletAdapter::requestSend(
+    std::vector<CryptoNote::WalletLegacyTransfer> transfers, quint64 fee,
+    bool prepareOnly, const CryptoPQ::SeedMaster* authorizedSeed, QObject* receiver,
+    std::function<void(QString, QString)> completion) {
+  if (isWalletOperationInProgress()) {
+    return false;
+  }
+  std::shared_ptr<AuthorizedSpendSeed> seed;
+  if (authorizedSeed != nullptr) {
+    seed = std::make_shared<AuthorizedSpendSeed>();
+    seed->value = *authorizedSeed;
+  }
+
+  struct Result {
+    QString raw;
+    QString error;
+  };
+  auto result = std::make_shared<Result>();
+  return startWalletOperation(
+      [this, transfers = std::move(transfers), fee, prepareOnly,
+       seed = std::move(seed), result]() {
+        try {
+          if (fee != 0 && fee < NodeAdapter::instance().getCurrentMinimalFee()) {
+            result->error = tr("Incorrect fee value");
+            return;
+          }
+          const auto* authorized = seed ? &seed->value : nullptr;
+          if (prepareOnly) {
+            result->raw = prepareRawTransactionImpl(authorized, transfers, fee, &result->error);
+          } else {
+            result->error = sendTransactionImpl(authorized, transfers, fee);
+          }
+        } catch (const std::exception& error) {
+          result->error = tr("Failed to process transaction: %1").arg(QString::fromUtf8(error.what()));
+        }
+      },
+      [guard = QPointer<QObject>(receiver), completion = std::move(completion), result]() {
+        if (guard) {
+          completion(std::move(result->raw), std::move(result->error));
+        }
+      });
+}
+
+QString WalletAdapter::sendTransactionImpl(
     const CryptoPQ::SeedMaster* _seedMaster,
     const std::vector<CryptoNote::WalletLegacyTransfer>& _transfers,
     quint64 _fee) {
   Q_CHECK_PTR(m_wallet);
+  Q_EMIT walletStateChangedSignal(tr("Sending transaction"));
+  int code = CryptoNote::error::INTERNAL_WALLET_ERROR;
+  QString message;
   try {
-    lock();
-    Q_EMIT walletStateChangedSignal(tr("Sending transaction"));
     // The destination string (raw PQ address or account number) is resolved
     // inside WalletLegacy::sendTransaction itself (see Wallet/PqRecipient.h);
     // the GUI does not need to pre-resolve it. Mixin and payment IDs no longer
@@ -1324,8 +1504,8 @@ void WalletAdapter::sendTransactionImpl(
     } else {
       m_wallet->sendTransaction(_transfers, _fee, "", 0, 0);
     }
+    return {};
   } catch (const CryptoNote::PqSendError& _error) {
-    int code = CryptoNote::error::INTERNAL_WALLET_ERROR;
     switch (_error.code) {
       case CryptoNote::PqSendErrorCode::InsufficientFunds:
         code = CryptoNote::error::INSUFFICIENT_FUNDS;
@@ -1347,33 +1527,26 @@ void WalletAdapter::sendTransactionImpl(
     }
 
     m_logger(Logging::WARNING) << "PQ transaction could not be sent: " << _error.what();
-    unlock();
-    Q_EMIT walletSendTransactionCompletedSignal(
-      CryptoNote::WALLET_LEGACY_INVALID_TRANSACTION_ID, code, walletErrorMessage(code));
-    Q_EMIT updateBlockStatusTextWithDelaySignal();
+    message = walletErrorMessage(code);
   } catch (std::system_error& _error) {
     // A synchronous failure (an unresolvable account number -> BAD_ADDRESS,
     // insufficient funds, a relay error, …) is thrown here rather than delivered
     // through the completion observer. Surface it exactly like a completed-with-
     // error send so the Send frame reports the reason; otherwise the status bar is
     // left stuck on "Sending transaction" with nothing logged.
-    unlock();
-    const int code = _error.code().value();
-    Q_EMIT walletSendTransactionCompletedSignal(
-      CryptoNote::WALLET_LEGACY_INVALID_TRANSACTION_ID, code, walletErrorMessage(code));
-    Q_EMIT updateBlockStatusTextWithDelaySignal();
+    code = _error.code().value();
+    message = walletErrorMessage(code);
   } catch (const std::exception& _error) {
     // Keep unexpected builder/signing failures inside the GUI boundary. These are
     // synchronous, so without this guard a runtime_error would unwind through the
     // Qt event handler and terminate the application.
     m_logger(Logging::ERROR) << "Unexpected error while sending transaction: " << _error.what();
-    unlock();
-    const int code = CryptoNote::error::INTERNAL_WALLET_ERROR;
-    Q_EMIT walletSendTransactionCompletedSignal(
-      CryptoNote::WALLET_LEGACY_INVALID_TRANSACTION_ID, code,
-      tr("Failed to send transaction: %1").arg(QString::fromUtf8(_error.what())));
-    Q_EMIT updateBlockStatusTextWithDelaySignal();
+    message = tr("Failed to send transaction: %1").arg(QString::fromUtf8(_error.what()));
   }
+  Q_EMIT walletSendTransactionCompletedSignal(
+      CryptoNote::WALLET_LEGACY_INVALID_TRANSACTION_ID, code, message);
+  Q_EMIT updateBlockStatusTextWithDelaySignal();
+  return message;
 }
 
 void WalletAdapter::schedulePqConsolidationCheck(bool _force) {
@@ -1394,7 +1567,7 @@ void WalletAdapter::schedulePqConsolidationCheck(bool _force) {
 }
 
 void WalletAdapter::checkPqConsolidation() {
-  if (m_wallet == nullptr || !m_isSynchronized.load() ||
+  if (m_wallet == nullptr || m_walletClosing || !m_isSynchronized.load() ||
       m_isRebuildInProgress.load() || m_consolidationInProgress.load() ||
       m_consolidationPromptOutstanding.load() ||
       m_consolidationRetryBlocked.load()) {
@@ -1402,43 +1575,53 @@ void WalletAdapter::checkPqConsolidation() {
   }
 
   auto* wallet = dynamic_cast<CryptoNote::WalletLegacy*>(m_wallet);
-  if (wallet == nullptr || !wallet->pqEnabled()) {
+  if (wallet == nullptr) {
     return;
   }
+  if (m_walletOperation.isBusy()) {
+    m_consolidationCheckDeferred = true;
+    return;
+  }
+
   const bool protectedSpend = isYubiKeyProtected();
-  if (wallet->isTrackingWallet() && !protectedSpend) {
-    return;
-  }
-
-  // Never stack maintenance transactions. Waiting for confirmation gives the
-  // next plan a stable spendable set and avoids filling the pool with a chain of
-  // self-spends. This checks ledger transaction state, not the UI's broader
-  // "pending balance", which also includes immature coinbase outputs.
-  if (wallet->pqHasUnconfirmedTransactions()) {
-    return;
-  }
-
-  try {
-    const CryptoNote::PqConsolidationPlan plan =
-        wallet->pqConsolidationPlan();
-    if (!plan.useful() ||
-        plan.availableInputs <=
-            CryptoNote::parameters::MAX_PQ_INPUTS_PER_TX) {
-      return;
-    }
-
-    const bool automatic =
-        Settings::instance().isAutoConsolidationEnabled() &&
-        !protectedSpend;
-    m_consolidationPromptOutstanding = true;
-    Q_EMIT walletConsolidationSuggestedSignal(
-        static_cast<quint64>(plan.availableInputs),
-        static_cast<quint64>(plan.selectedInputs),
-        static_cast<quint64>(plan.resultingOutputs), plan.fee,
-        automatic, protectedSpend);
-  } catch (const std::exception& error) {
-    m_logger(Logging::WARNING)
-        << "Could not evaluate PQ consolidation: " << error.what();
+  auto plan = std::make_shared<CryptoNote::PqConsolidationPlan>();
+  const bool started = startWalletOperation(
+      [this, wallet, protectedSpend, plan]() {
+        try {
+          if (!wallet->pqEnabled() || (wallet->isTrackingWallet() && !protectedSpend) ||
+              wallet->pqHasUnconfirmedTransactions()) {
+            return;
+          }
+          // Read the signing height before taking the wallet's ledger lock to
+          // copy the inputs. The backend preview holds it during the node read.
+          const auto& currency = CurrencyAdapter::instance().getCurrency();
+          CryptoNote::PqConsolidationRequest request;
+          std::memcpy(request.genesisId.data(), currency.genesisBlockHash().data,
+                      request.genesisId.size());
+          request.signingHeight = NodeAdapter::instance().getNode()->getLocalBlockCount();
+          request.deliveryV2Height = currency.pqDeliveryV2Height();
+          request.scheme = CryptoNote::PqDepositScheme::SingleKeyIndex;
+          *plan = CryptoNote::planPqConsolidation(wallet->pqSpendableInputs(), request);
+        } catch (const std::exception& error) {
+          m_logger(Logging::WARNING) << "Could not evaluate PQ consolidation: " << error.what();
+        }
+      },
+      [this, plan, protectedSpend]() {
+        if (!plan->useful() ||
+            plan->availableInputs <= CryptoNote::parameters::MAX_PQ_INPUTS_PER_TX ||
+            !m_isSynchronized.load() || m_consolidationPromptOutstanding.load() ||
+            m_consolidationRetryBlocked.load()) {
+          return;
+        }
+        const bool automatic =
+            Settings::instance().isAutoConsolidationEnabled() && !protectedSpend;
+        m_consolidationPromptOutstanding = true;
+        Q_EMIT walletConsolidationSuggestedSignal(
+            static_cast<quint64>(plan->availableInputs), static_cast<quint64>(plan->selectedInputs),
+            static_cast<quint64>(plan->resultingOutputs), plan->fee, automatic, protectedSpend);
+      });
+  if (!started) {
+    m_consolidationCheckDeferred = true;
   }
 }
 
@@ -1455,9 +1638,20 @@ void WalletAdapter::reevaluatePqConsolidation() {
 
 void WalletAdapter::consolidatePqOutputs(WId _parentWindow, bool _automatic) {
   m_consolidationPromptOutstanding = false;
-  if (m_consolidationInProgress.exchange(true)) {
+  if (m_consolidationInProgress.load()) {
     return;
   }
+  if (m_walletOperation.isBusy()) {
+    if (_automatic) {
+      m_consolidationCheckDeferred = true;
+    } else {
+      Q_EMIT walletConsolidationCompletedSignal(false,
+          tr("Wait for the current wallet operation to finish before consolidating."),
+          {}, 0, 0, 0, false);
+    }
+    return;
+  }
+  m_consolidationInProgress = true;
 
   auto finishFailure = [this, _automatic](const QString& message) {
     m_consolidationInProgress = false;
@@ -1467,7 +1661,7 @@ void WalletAdapter::consolidatePqOutputs(WId _parentWindow, bool _automatic) {
     Q_EMIT updateBlockStatusTextWithDelaySignal();
   };
 
-  if (m_wallet == nullptr || !m_isSynchronized.load() ||
+  if (m_wallet == nullptr || m_walletClosing || !m_isSynchronized.load() ||
       m_isRebuildInProgress.load()) {
     finishFailure(tr("The wallet must be open and fully synchronized before consolidation."));
     return;
@@ -1478,26 +1672,25 @@ void WalletAdapter::consolidatePqOutputs(WId _parentWindow, bool _automatic) {
     finishFailure(tr("This wallet backend does not support output consolidation."));
     return;
   }
-  if (wallet->pqHasUnconfirmedTransactions()) {
-    finishFailure(tr("Wait for the current pending transaction to confirm before consolidating again."));
-    return;
-  }
-
-  CryptoPQ::SeedMaster seedMaster{};
-  Tools::SecretLock scrubSeed(seedMaster.data(), seedMaster.size());
+  std::shared_ptr<AuthorizedSpendSeed> seed;
   const bool protectedSpend = isYubiKeyProtected();
   if (wallet->isTrackingWallet() && !protectedSpend) {
     finishFailure(tr("A tracking wallet cannot consolidate outputs."));
     return;
   }
   if (protectedSpend) {
+    if (wallet->pqHasUnconfirmedTransactions()) {
+      finishFailure(tr("Wait for the current pending transaction to confirm before consolidating again."));
+      return;
+    }
     if (_automatic) {
       finishFailure(tr("Automatic consolidation cannot authorize a YubiKey-protected spend."));
       return;
     }
+    seed = std::make_shared<AuthorizedSpendSeed>();
     QString errorText;
     if (!unlockYubiKeySeed(
-            _parentWindow, seedMaster, errorText,
+            _parentWindow, seed->value, errorText,
             tr("Authorize wallet output consolidation"))) {
       finishFailure(errorText.isEmpty()
                         ? tr("YubiKey authorization was cancelled.")
@@ -1506,70 +1699,65 @@ void WalletAdapter::consolidatePqOutputs(WId _parentWindow, bool _automatic) {
     }
   }
 
-  bool adapterLocked = false;
-  try {
-    lock();
-    adapterLocked = true;
-    Q_EMIT walletStateChangedSignal(tr("Consolidating wallet outputs"));
-
-    CryptoNote::PqConsolidationResult result = protectedSpend
-        ? wallet->consolidatePqOutputsWithSeed(seedMaster)
-        : wallet->consolidatePqOutputs();
-    const Crypto::Hash txid =
-        getObjectHash(result.transaction.tx);
-    const QString txHash =
-        QString::fromStdString(Common::podToHex(txid));
-    const quint64 selectedInputs =
-        static_cast<quint64>(result.plan.selectedInputs);
-    const quint64 resultingOutputs =
-        static_cast<quint64>(result.plan.resultingOutputs);
-    const quint64 fee = result.plan.fee;
-
-    unlock();
-    adapterLocked = false;
-    m_consolidationInProgress = false;
-    m_consolidationRetryBlocked = false;
-
-    QString warning;
-    if (!save(true, true)) {
-      warning = tr("The transaction was relayed, but the wallet could not start saving its updated cache. Do not repeat the consolidation; close the wallet only after a successful save.");
+  struct Result {
+    QString hash;
+    QString error;
+    quint64 selectedInputs = 0;
+    quint64 resultingOutputs = 0;
+    quint64 fee = 0;
+  };
+  auto result = std::make_shared<Result>();
+  const bool started = startWalletOperation(
+      [this, wallet, seed = std::move(seed), result]() {
+        try {
+          if (!m_isSynchronized.load()) {
+            result->error = tr("The wallet must be open and fully synchronized before consolidation.");
+            return;
+          }
+          // Preserve the confirmation gate on the worker immediately before signing.
+          if (wallet->pqHasUnconfirmedTransactions()) {
+            result->error = tr("Wait for the current pending transaction to confirm before consolidating again.");
+            return;
+          }
+          Q_EMIT walletStateChangedSignal(tr("Consolidating wallet outputs"));
+          const auto batch = seed
+              ? wallet->consolidatePqOutputsWithSeed(seed->value)
+              : wallet->consolidatePqOutputs();
+          result->hash = QString::fromStdString(Common::podToHex(getObjectHash(batch.transaction.tx)));
+          result->selectedInputs = static_cast<quint64>(batch.plan.selectedInputs);
+          result->resultingOutputs = static_cast<quint64>(batch.plan.resultingOutputs);
+          result->fee = batch.plan.fee;
+        } catch (const CryptoNote::PqSendError& error) {
+          result->error = tr("Consolidation was not created: %1").arg(QString::fromUtf8(error.what()));
+        } catch (const std::system_error& error) {
+          result->error = tr("Consolidation was not relayed: %1").arg(QString::fromUtf8(error.what()));
+        } catch (const std::exception& error) {
+          result->error = tr("Consolidation failed: %1").arg(QString::fromUtf8(error.what()));
+        }
+      },
+      [this, _automatic, finishFailure, result]() {
+        if (!result->error.isEmpty()) {
+          finishFailure(result->error);
+          return;
+        }
+        m_consolidationInProgress = false;
+        m_consolidationRetryBlocked = false;
+        QString warning;
+        if (!save(true, true)) {
+          warning = tr("The transaction was relayed, but the wallet could not start saving its updated cache. Do not repeat the consolidation; close the wallet only after a successful save.");
+        }
+        Q_EMIT walletConsolidationCompletedSignal(
+            true, warning, result->hash, result->selectedInputs, result->resultingOutputs, result->fee, _automatic);
+        Q_EMIT updateBlockStatusTextWithDelaySignal();
+      });
+  if (!started) {
+    if (_automatic) {
+      m_consolidationInProgress = false;
+      m_consolidationCheckDeferred = true;
+    } else {
+      finishFailure(tr("Wait for the current wallet operation to finish before consolidating."));
     }
-    Q_EMIT walletConsolidationCompletedSignal(
-        true, warning, txHash, selectedInputs, resultingOutputs, fee,
-        _automatic);
-    Q_EMIT updateBlockStatusTextWithDelaySignal();
-  } catch (const CryptoNote::PqSendError& error) {
-    if (adapterLocked) {
-      unlock();
-    }
-    finishFailure(tr("Consolidation was not created: %1")
-                      .arg(QString::fromUtf8(error.what())));
-  } catch (const std::system_error& error) {
-    if (adapterLocked) {
-      unlock();
-    }
-    finishFailure(tr("Consolidation was not relayed: %1")
-                      .arg(QString::fromUtf8(error.what())));
-  } catch (const std::exception& error) {
-    if (adapterLocked) {
-      unlock();
-    }
-    finishFailure(tr("Consolidation failed: %1")
-                      .arg(QString::fromUtf8(error.what())));
   }
-}
-
-QString WalletAdapter::prepareRawTransaction(
-    const std::vector<CryptoNote::WalletLegacyTransfer>& _transfers,
-    quint64 _fee, QString* _errorText) {
-  return prepareRawTransactionImpl(nullptr, _transfers, _fee, _errorText);
-}
-
-QString WalletAdapter::prepareRawTransactionWithSeed(
-    const CryptoPQ::SeedMaster& _seedMaster,
-    const std::vector<CryptoNote::WalletLegacyTransfer>& _transfers,
-    quint64 _fee, QString* _errorText) {
-  return prepareRawTransactionImpl(&_seedMaster, _transfers, _fee, _errorText);
 }
 
 QString WalletAdapter::prepareRawTransactionImpl(
@@ -1581,7 +1769,6 @@ QString WalletAdapter::prepareRawTransactionImpl(
     _errorText->clear();
   }
 
-  lock();
   Q_EMIT walletStateChangedSignal(tr("Preparing transaction"));
   try {
     CryptoNote::TransactionId transactionId = CryptoNote::WALLET_LEGACY_INVALID_TRANSACTION_ID;
@@ -1596,7 +1783,6 @@ QString WalletAdapter::prepareRawTransactionImpl(
     } else {
       raw = m_wallet->prepareRawTransaction(transactionId, _transfers, _fee, "", 0, 0);
     }
-    unlock();
     Q_EMIT updateBlockStatusTextWithDelaySignal();
     return QString::fromStdString(raw);
   } catch (const CryptoNote::PqSendError& _error) {
@@ -1619,7 +1805,6 @@ QString WalletAdapter::prepareRawTransactionImpl(
     }
   }
 
-  unlock();
   Q_EMIT updateBlockStatusTextWithDelaySignal();
   return QString();
 }
@@ -1672,10 +1857,15 @@ void WalletAdapter::registerAccountNumber(AccountRegistrationMode _mode) {
     return;
   }
 
-  Q_EMIT walletStateChangedSignal(tr("Registering account number"));
-  std::thread([this, _mode]() {
-    doRegisterAccountNumber(_mode);
-  }).detach();
+  if (isWalletOperationInProgress() ||
+      !startWalletOperation([this, _mode]() {
+        Q_EMIT walletStateChangedSignal(tr("Registering account number"));
+        doRegisterAccountNumber(_mode);
+      })) {
+    Q_EMIT accountRegistrationCompletedSignal(
+        std::make_error_code(std::errc::operation_in_progress).value(),
+        tr("Wait for the current wallet operation to finish before registering."), {});
+  }
 }
 
 void WalletAdapter::doRegisterAccountNumber(AccountRegistrationMode _mode) {
@@ -1716,19 +1906,12 @@ void WalletAdapter::doRegisterAccountNumber(AccountRegistrationMode _mode) {
       });
 
       QString transactionHash;
-      try {
-        lock();
-        const CryptoNote::TransactionId transactionId =
+      const CryptoNote::TransactionId transactionId =
           m_wallet->sendTransaction(transfers, 0, std::string(extra.begin(), extra.end()), 0, 0);
-
-        CryptoNote::WalletLegacyTransaction transaction;
-        if (transactionId != CryptoNote::WALLET_LEGACY_INVALID_TRANSACTION_ID &&
-            m_wallet->getTransaction(transactionId, transaction)) {
-          transactionHash = QString::fromStdString(Common::podToHex(transaction.hash));
-        }
-      } catch (...) {
-        unlock();
-        throw;
+      CryptoNote::WalletLegacyTransaction transaction;
+      if (transactionId != CryptoNote::WALLET_LEGACY_INVALID_TRANSACTION_ID &&
+          m_wallet->getTransaction(transactionId, transaction)) {
+        transactionHash = QString::fromStdString(Common::podToHex(transaction.hash));
       }
 
       finishRegistration(0, QString(), transactionHash);
@@ -1799,6 +1982,9 @@ void WalletAdapter::doRegisterAccountNumber(AccountRegistrationMode _mode) {
 
 bool WalletAdapter::changePassword(const QString& _oldPassword, const QString& _newPassword) {
   Q_CHECK_PTR(m_wallet);
+  if (isWalletOperationInProgress()) {
+    return false;
+  }
   try {
     if (m_wallet->changePassword(_oldPassword.toStdString(), _newPassword.toStdString()).value() == CryptoNote::error::WRONG_PASSWORD) {
       return false;
@@ -1875,7 +2061,9 @@ void WalletAdapter::runWalletRpc() {
 
   m_dispatcherTimer = new QTimer(this);
   connect(m_dispatcherTimer, &QTimer::timeout, [this]() {
-      m_rpcDispatcher->yield();  // Drive the RPC server's event loop
+    if (!isWalletOperationInProgress()) {
+      m_rpcDispatcher->yield();
+    }
   });
   m_dispatcherTimer->start(1);  // Run every 1ms
 }
@@ -2072,7 +2260,6 @@ void WalletAdapter::externalTransactionCreated(CryptoNote::TransactionId _transa
 }
 
 void WalletAdapter::sendTransactionCompleted(CryptoNote::TransactionId _transaction_id, std::error_code _error) {
-  unlock();
   Q_EMIT walletSendTransactionCompletedSignal(_transaction_id, _error.value(), walletErrorMessage(_error.value()));
   Q_EMIT updateBlockStatusTextWithDelaySignal();
 }
@@ -2132,7 +2319,11 @@ void WalletAdapter::onWalletSendTransactionCompleted(CryptoNote::TransactionId _
     Q_EMIT walletTransactionCreatedSignal(_transactionId);
   }
 
-  save(true, true);
+  if (m_walletOperation.isBusy()) {
+    m_saveAfterWalletOperation = true;
+  } else if (!m_walletClosing) {
+    save(true, true);
+  }
 }
 
 void WalletAdapter::transactionUpdated(CryptoNote::TransactionId _transactionId) {
@@ -2153,6 +2344,9 @@ void WalletAdapter::unlock() {
 
 bool WalletAdapter::openFile(const QString& _file, bool _readOnly,
                              bool _waitForLock) {
+  if (m_walletOperation.isBusy()) {
+    return false;
+  }
   if (_waitForLock) {
     lock();
   } else if (!m_mutex.tryLock()) {
